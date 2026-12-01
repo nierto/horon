@@ -33,7 +33,7 @@ fn ma_config(partial: bool) -> HoronConfig {
         auto_compact_threshold: 0,
         partial_reads: partial,
         meaning_addressed: true,
-        semantic_bounds: (0.0, 1000.0),
+        semantic_bounds: (FixedPoint::ZERO, FixedPoint::from_int(1000)),
         // Bulk build: the default (Batched) fsyncs the WAL on EVERY append,
         // so a 100k-node load pays ~200k fsyncs (~minutes of pure disk sync).
         // This file is made durable by the final compact() (which writes and

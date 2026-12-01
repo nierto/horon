@@ -60,7 +60,7 @@ subscribe_wal(..) | wal_entries_since(seq) -> WalTail | wal_len() -> u32
 len() | is_empty() | path() | store() -> &Store      # engine escape hatch (type re-exported)
 
 HoronHistory::open(path): epochs() -> &[EpochInfo] | as_of(id) -> HoronStateView
-  | trajectory(key, &Range) -> Vec<(u64, Vec<f64>)> | delta(a, b)   # read-only temporal
+  | trajectory(key, &Range) -> Vec<(u64, Vec<FixedPoint>)> | delta(a, b, &Range)   # read-only temporal
 ```
 
 CLI (feature `import`): `htt import-csv | import-fs | import-json | import-sqlite | import-vec [--quantized] | inspect | query`
@@ -85,7 +85,7 @@ NO_CODE:      htt import-* input.x out.htt -> htt query out.htt /path k
 
 ```
 GUARANTEE: bit-identical replay: same operations, same bytes, any platform
-REQUIRES:  g_math 0.7.3+ Q64_64 (Fixed<i128, 64>); one g_math minor across horon and horon-engine
+REQUIRES:  g_math 0.7.6+ Q64_64 (Fixed<i128, 64>); one g_math minor across horon and horon-engine
 ENSURES:   WAL doubles as replication; golden CRCs pin the format
 NEVER:     floats in the compute path; f64 params/returns on new API (FixedPoint only)
 
@@ -111,7 +111,7 @@ CONSTRAINT: geometry is derived state, not persisted; lazily-loaded stores re-em
 ## ::GRAPH
 
 ```
-DEPENDS_ON:   horon-engine (sibling path dep until published; version 0.9.1), g_math 0.7.3+, zstd, crc32fast, memmap2
+DEPENDS_ON:   horon-engine (sibling path dep until published; version 0.9.1), g_math 0.7.6+, zstd, crc32fast, memmap2
 PROVIDES_TO:  htt CLI (feature import) | any language reader written from HTT_FORMAT.md
 RE_EXPORTS:   Store, StoreError, SemanticOutlier, SemanticDisk; the engine is reachable through this crate alone
 ORACLES:      tests/corpus_conformance.rs (corpus byte-identity) | tests/determinism.rs (golden CRCs)

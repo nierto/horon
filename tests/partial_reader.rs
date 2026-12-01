@@ -31,13 +31,14 @@ fn coords(vals: &[f64]) -> Vec<u8> {
 }
 
 fn ma_cfg() -> HoronConfig {
+    use g_math::fixed_point::Q64_64 as FixedPoint;
     HoronConfig {
         dimension: 4,
         semantic_dims: SEM_DIMS,
         compression: false,
         auto_compact_threshold: 0,
         meaning_addressed: true,
-        semantic_bounds: (0.0, 1.0),
+        semantic_bounds: (FixedPoint::ZERO, FixedPoint::from_int(1)),
         durability: DurabilityMode::Relaxed,
         ..Default::default()
     }

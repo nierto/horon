@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use horon::header::GeoHeader;
-use horon::{Horon, HoronConfig};
+use horon::{DurabilityMode, Horon, HoronConfig, HoronReader};
 use g_math::fixed_point::Q64_64 as FixedPoint;
 
 const USER_DIM_START: usize = 16;
@@ -215,14 +215,15 @@ fn build_config(
     bounds: (FixedPoint, FixedPoint),
     quantized: bool,
 ) -> HoronConfig {
-    // The v3 bounds section stores f64 pairs, so this is the one conversion
-    // the format requires; every computation above it is fixed point.
-    let bounds = (bounds.0.to_f64(), bounds.1.to_f64());
     HoronConfig {
         dimension: 4,
         semantic_dims: (USER_DIM_START + user_dims) as u8,
         compression: false, // required by meaning-addressed & partial modes
         auto_compact_threshold: 0,
+        // All importers finish with `compact()`, which writes and fsyncs the
+        // complete snapshot + directory entry once at the end. Relaxed WAL
+        // durability avoids paying an fsync on every row/metadata write.
+        durability: DurabilityMode::Relaxed,
         meaning_addressed,
         semantic_bounds: bounds,
         quantized_semantic: quantized,
@@ -237,7 +238,7 @@ fn check_dims(user_dims: usize, quantized: bool) -> Result<(), String> {
     let total = USER_DIM_START + user_dims;
     if total > u8::MAX as usize {
         return Err(format!(
-            "too many dimensions: {} user + {} reserved = {} exceeds the {}-dimension              format limit (use --take-dims / fewer dim fields)",
+            "too many dimensions: {} user + {} reserved = {} exceeds the {}-dimension format limit (use --take-dims / fewer dim fields)",
             user_dims, USER_DIM_START, total, u8::MAX
         ));
     }
@@ -247,18 +248,26 @@ fn check_dims(user_dims: usize, quantized: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// TQ1.9 value range guard for `--quantized` imports: fail during the bounds
-/// pass, before any file is created, naming the offending value.
+/// Exact integer TQ1.9 range guard for `--quantized` imports: delegates
+/// directly to `horon::quant::quantize_raw` so boundary behavior matches
+/// `set_semantic` with zero floating-point rounding drift.
 fn check_tq19_range(v: FixedPoint, what: &str) -> Result<(), String> {
-    const TQ19_MAX: f64 = 29_524.0 / 19_683.0;
-    let v = v.to_f64();
-    if v.abs() > TQ19_MAX {
+    if horon::quant::quantize_raw(v.raw()).is_none() {
         return Err(format!(
-            "{}: value {} is outside the TQ1.9 range ±{:.5} required by --quantized              (normalize the source values, or drop --quantized)",
-            what, v, TQ19_MAX
+            "{}: value {} is outside the TQ1.9 range ±1.49987 required by --quantized (normalize the source values, or drop --quantized)",
+            what, v
         ));
     }
     Ok(())
+}
+
+/// Parse a JSON numeric value directly from its exact decimal text into Q64.64
+/// (avoids 53-bit `f64` quantization).
+fn json_number_to_fixed(v: &serde_json::Value) -> Result<FixedPoint, DimParseError> {
+    match v {
+        serde_json::Value::Number(num) => parse_dim(&num.to_string()),
+        _ => Err(DimParseError::NotNumeric),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +383,7 @@ fn import_csv(args: &[String]) -> Result<(), String> {
         }
 
         let payload: Vec<String> = row.iter().map(str::to_string).collect();
-        gf.put(&key, payload.join(",").as_bytes()).map_err(|e| e.to_string())?;
+        gf.put_data_only(&key, payload.join(",").as_bytes()).map_err(|e| e.to_string())?;
 
         for (i, header) in headers.iter().enumerate() {
             if path_idx.contains(&i) || dim_idx.contains(&i) || key_idx == Some(i) {
@@ -519,7 +528,7 @@ fn import_fs(args: &[String]) -> Result<(), String> {
     for it in &items {
         let key = format!("/{}", it.rel.split('/').map(sanitize).collect::<Vec<_>>().join("/"));
         let data = std::fs::read(root.join(&it.rel)).map_err(|e| e.to_string())?;
-        gf.put(&key, &data).map_err(|e| e.to_string())?;
+        gf.put_data_only(&key, &data).map_err(|e| e.to_string())?;
         let _ = gf.set_meta(&key, "bytes", &it.size.to_string());
         if let Some(ext) = Path::new(&it.rel).extension() {
             let _ = gf.set_meta(&key, "ext", &ext.to_string_lossy());
@@ -585,13 +594,15 @@ fn collect_json_dims(
             for key in sorted_keys(obj) {
                 let child = &obj[key];
                 if dim_fields.contains(&key.as_str()) {
-                    let n = child.as_f64().ok_or_else(|| {
-                        format!("{}/{}: dim field is not a finite number", at, key)
+                    let fp = json_number_to_fixed(child).map_err(|e| match e {
+                        DimParseError::NotNumeric => {
+                            format!("{}/{}: dim field is not a finite number", at, key)
+                        }
+                        DimParseError::NotFinite => {
+                            format!("{}/{}: dim field is not finite", at, key)
+                        }
                     })?;
-                    if !n.is_finite() {
-                        return Err(format!("{}/{}: dim field is not finite", at, key));
-                    }
-                    out.push(FixedPoint::from_f64(n));
+                    out.push(fp);
                 } else if child.is_object() || child.is_array() {
                     collect_json_dims(child, &format!("{}/{}", at, sanitize(key)), dim_fields, out)?;
                 }
@@ -625,7 +636,7 @@ fn emit_json(
     match v {
         serde_json::Value::Object(obj) => {
             if path != "/" {
-                gf.put(path, b"").map_err(|e| e.to_string())?;
+                gf.put_data_only(path, b"").map_err(|e| e.to_string())?;
                 *nodes += 1;
             }
             let mut dims: Vec<FixedPoint> = vec![FixedPoint::from_int(0); dim_fields.len()];
@@ -633,8 +644,8 @@ fn emit_json(
             for key in sorted_keys(obj) {
                 let child = &obj[key];
                 if let Some(d) = dim_fields.iter().position(|f| f == key) {
-                    if let Some(n) = child.as_f64() {
-                        dims[d] = FixedPoint::from_f64(n);
+                    if let Ok(fp) = json_number_to_fixed(child) {
+                        dims[d] = fp;
                         has_dims = true;
                         continue; // consumed as a dimension
                     }
@@ -654,7 +665,16 @@ fn emit_json(
                             serde_json::Value::String(s) => s.clone(),
                             other => other.to_string(),
                         };
-                        gf.set_meta(path, key, &val).map_err(|e| e.to_string())?;
+                        if path == "/" {
+                            // Root "/" is not serialized as a snapshot entry;
+                            // store root-level scalars as leaf nodes so they
+                            // survive compaction rather than being dropped.
+                            gf.put_data_only(&child_path, val.as_bytes())
+                                .map_err(|e| e.to_string())?;
+                            *nodes += 1;
+                        } else if !key.starts_with('_') {
+                            gf.set_meta(path, key, &val).map_err(|e| e.to_string())?;
+                        }
                     }
                 }
             }
@@ -665,7 +685,7 @@ fn emit_json(
         }
         serde_json::Value::Array(items) => {
             if path != "/" {
-                gf.put(path, b"").map_err(|e| e.to_string())?;
+                gf.put_data_only(path, b"").map_err(|e| e.to_string())?;
                 *nodes += 1;
             }
             for (i, item) in items.iter().enumerate() {
@@ -684,7 +704,8 @@ fn emit_json(
                             serde_json::Value::String(s) => s.clone(),
                             other => other.to_string(),
                         };
-                        gf.put(&child_path, val.as_bytes()).map_err(|e| e.to_string())?;
+                        gf.put_data_only(&child_path, val.as_bytes())
+                            .map_err(|e| e.to_string())?;
                         *nodes += 1;
                     }
                 }
@@ -790,10 +811,16 @@ impl Cell {
         }
     }
 
-    fn as_f64(&self) -> Option<f64> {
+    fn as_fixed(&self) -> Option<Result<FixedPoint, DimParseError>> {
         match self {
-            Cell::Int(i) => Some(*i as f64),
-            Cell::Real(f) => Some(*f),
+            Cell::Int(i) => Some(Ok(FixedPoint::from_str(&i.to_string()))),
+            Cell::Real(f) => {
+                if f.is_finite() {
+                    Some(Ok(FixedPoint::from_f64(*f)))
+                } else {
+                    Some(Err(DimParseError::NotFinite))
+                }
+            }
             _ => None,
         }
     }
@@ -1085,16 +1112,15 @@ fn import_sqlite(args: &[String]) -> Result<(), String> {
             });
 
             for c in &info.dim_cols {
-                match get(c).and_then(Cell::as_f64) {
-                    Some(v) if v.is_finite() => {
-                        let v = FixedPoint::from_f64(v);
+                match get(c).and_then(Cell::as_fixed) {
+                    Some(Ok(v)) => {
                         if quantized {
                             check_tq19_range(v, &format!("{}.{}", info.name, c))?;
                         }
                         dim_vals.push(v);
                     }
-                    Some(_) => return Err(format!("{}.{}: non-finite dim value", info.name, c)),
-                    None => {} // NULL/non-numeric dims default to 0.0 at insert
+                    Some(Err(_)) => return Err(format!("{}.{}: non-finite dim value", info.name, c)),
+                    None => {} // NULL/non-numeric dims default to 0 at insert
                 }
             }
             rows_out.push(Row { cells, key, parent_lookup });
@@ -1145,7 +1171,7 @@ fn import_sqlite(args: &[String]) -> Result<(), String> {
                 obj.insert(name.clone(), cell.json());
             }
         }
-        gf.put(&path, serde_json::Value::Object(obj).to_string().as_bytes())
+        gf.put_data_only(&path, serde_json::Value::Object(obj).to_string().as_bytes())
             .map_err(|e| e.to_string())?;
 
         let get = |name: &str| row.cells.iter().find(|(n, _)| n == name).map(|(_, c)| c);
@@ -1175,7 +1201,12 @@ fn import_sqlite(args: &[String]) -> Result<(), String> {
             let vals: Vec<FixedPoint> = info
                 .dim_cols
                 .iter()
-                .map(|c| FixedPoint::from_f64(get(c).and_then(Cell::as_f64).unwrap_or(0.0)))
+                .map(|c| {
+                    get(c)
+                        .and_then(Cell::as_fixed)
+                        .and_then(Result::ok)
+                        .unwrap_or(FixedPoint::ZERO)
+                })
                 .collect();
             gf.set_semantic(&path, encode_dims(&vals, USER_DIM_START + user_dims))
                 .map_err(|e| e.to_string())?;
@@ -1332,11 +1363,9 @@ fn import_vec(args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("line {}: no '{}' array", n, vector_field))?;
         let mut vals = Vec::with_capacity(arr.len());
         for v in arr {
-            let f = v
-                .as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| format!("line {}: non-numeric vector component", n))?;
-            vals.push(FixedPoint::from_f64(f));
+            let fp = json_number_to_fixed(v)
+                .map_err(|_| format!("line {}: non-numeric or non-finite vector component", n))?;
+            vals.push(fp);
         }
         if let Some(t) = take_dims {
             vals.truncate(t);
@@ -1401,7 +1430,7 @@ fn import_vec(args: &[String]) -> Result<(), String> {
         if !seen.insert(key.clone()) {
             collisions += 1;
         }
-        gf.put(&key, obj.to_string().as_bytes()).map_err(|e| e.to_string())?;
+        gf.put_data_only(&key, obj.to_string().as_bytes()).map_err(|e| e.to_string())?;
 
         if let Some(map) = obj.as_object() {
             for field in sorted_keys(map) {
@@ -1467,13 +1496,10 @@ fn read_header(path: &str) -> Result<GeoHeader, String> {
     GeoHeader::from_bytes(&buf).map_err(|e| e.to_string())
 }
 
-fn open_fast(path: &str) -> Result<Horon, String> {
-    // Lazy geometry: instant open, all key/semantic queries available.
-    Horon::open_with_config(path, HoronConfig {
-        lazy_geometry: true,
-        ..Default::default()
-    })
-    .map_err(|e| e.to_string())
+fn open_fast(path: &str) -> Result<HoronReader, String> {
+    // Unlocked lazy reader: instant open, works alongside a live writer, all
+    // key/metadata/semantic queries available.
+    HoronReader::open_lazy(path).map_err(|e| e.to_string())
 }
 
 fn inspect(args: &[String]) -> Result<(), String> {
@@ -1491,7 +1517,7 @@ fn inspect(args: &[String]) -> Result<(), String> {
     println!("  compression: {}", if header.compression_enabled() { "zstd" } else { "none" });
     println!("  gacl:        {}", header.gacl_enabled());
     println!("  nodes:       {} (live: {})", header.node_count, gf.len());
-    println!("  wal entries: {}", gf.wal_len());
+    println!("  next seq:    {}", gf.next_seq());
     println!("  file size:   {} bytes", std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
 
     let keys = gf.list("/").map_err(|e| e.to_string())?;

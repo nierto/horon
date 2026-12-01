@@ -406,9 +406,12 @@ fn hilbert_locality_synthetic_clusters() {
         [0.50, 0.10, 0.90, 0.51],
     ];
 
-    let idx_a: Vec<HilbertIndex> = cluster_a.iter().map(|c| mapper.coords_to_index(c)).collect();
-    let idx_b: Vec<HilbertIndex> = cluster_b.iter().map(|c| mapper.coords_to_index(c)).collect();
-    let idx_c: Vec<HilbertIndex> = cluster_c.iter().map(|c| mapper.coords_to_index(c)).collect();
+    let to_fp = |c: &[f64]| -> Vec<g_math::fixed_point::Q64_64> {
+        c.iter().map(|&v| g_math::fixed_point::Q64_64::from_f64(v)).collect()
+    };
+    let idx_a: Vec<HilbertIndex> = cluster_a.iter().map(|c| mapper.coords_to_index(&to_fp(c))).collect();
+    let idx_b: Vec<HilbertIndex> = cluster_b.iter().map(|c| mapper.coords_to_index(&to_fp(c))).collect();
+    let idx_c: Vec<HilbertIndex> = cluster_c.iter().map(|c| mapper.coords_to_index(&to_fp(c))).collect();
 
     // Average intra-cluster Hilbert distance
     let mut intra_dists = Vec::new();
@@ -497,7 +500,9 @@ fn hilbert_locality_from_scale_htt() {
         .iter()
         .zip(normalized.iter())
         .map(|((key, raw_coords), norm)| {
-            let idx = mapper.coords_to_index(norm);
+            let norm_fp: Vec<g_math::fixed_point::Q64_64> =
+                norm.iter().map(|&v| g_math::fixed_point::Q64_64::from_f64(v)).collect();
+            let idx = mapper.coords_to_index(&norm_fp);
             (key.clone(), raw_coords.clone(), idx)
         })
         .collect();
@@ -606,7 +611,9 @@ fn hilbert_chunk_offsets_from_htt() {
         .iter()
         .zip(normalized.iter())
         .map(|((key, _), norm)| {
-            let idx = mapper.coords_to_index(norm);
+            let norm_fp: Vec<g_math::fixed_point::Q64_64> =
+                norm.iter().map(|&v| g_math::fixed_point::Q64_64::from_f64(v)).collect();
+            let idx = mapper.coords_to_index(&norm_fp);
             let offset = idx.chunk_offset(chunk_size);
             (key.clone(), offset, idx)
         })
@@ -651,8 +658,10 @@ fn hilbert_chunk_offsets_from_htt() {
         let sem = gf.get_semantic(key).unwrap();
         let coords = semantic_bytes_to_f64(&sem);
         let norm = normalize_coords(&[coords], dim_range.clone());
-        let idx1 = mapper.coords_to_index(&norm[0]);
-        let idx2 = mapper.coords_to_index(&norm[0]);
+        let norm_fp: Vec<g_math::fixed_point::Q64_64> =
+            norm[0].iter().map(|&v| g_math::fixed_point::Q64_64::from_f64(v)).collect();
+        let idx1 = mapper.coords_to_index(&norm_fp);
+        let idx2 = mapper.coords_to_index(&norm_fp);
         assert_eq!(idx1, idx2, "Hilbert mapping must be deterministic");
         println!("  Determinism:      PASS");
     }
@@ -736,7 +745,9 @@ fn full_pipeline_create_close_lazy_reopen_hilbert() {
         .iter()
         .zip(normalized.iter())
         .map(|((key, _), norm)| {
-            let idx = mapper.coords_to_index(norm);
+            let norm_fp: Vec<g_math::fixed_point::Q64_64> =
+                norm.iter().map(|&v| g_math::fixed_point::Q64_64::from_f64(v)).collect();
+            let idx = mapper.coords_to_index(&norm_fp);
             (key.clone(), idx)
         })
         .collect();

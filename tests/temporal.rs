@@ -221,7 +221,7 @@ fn trajectory_and_speculative_epochs() {
     let traj = hist.trajectory("/course", &(16..17));
     let ids: Vec<u64> = traj.iter().map(|(id, _)| *id).collect();
     assert_eq!(ids, vec![1, 2, 4], "speculative epoch 3 must be skipped");
-    let vals: Vec<f64> = traj.iter().map(|(_, v)| v[0]).collect();
+    let vals: Vec<f64> = traj.iter().map(|(_, v)| v[0].to_f64()).collect();
     assert!((vals[0] - 0.1).abs() < 1e-9);
     assert!((vals[1] - 0.5).abs() < 1e-9, "sample is the last write before the seal");
     assert!((vals[2] - 0.6).abs() < 1e-9);
@@ -253,9 +253,9 @@ fn delta_reports_added_removed_moved() {
     assert!(matches!(find("/leaves").kind, DeltaKind::Removed));
     match &find("/stays").kind {
         DeltaKind::Moved { displacement, distance } => {
-            assert!((displacement[0] - 0.3).abs() < 1e-9);
-            assert!((displacement[1] - 0.4).abs() < 1e-9);
-            assert!((distance - 0.5).abs() < 1e-9, "3-4-5 triangle");
+            assert!((displacement[0].to_f64() - 0.3).abs() < 1e-9);
+            assert!((displacement[1].to_f64() - 0.4).abs() < 1e-9);
+            assert!((distance.to_f64() - 0.5).abs() < 1e-9, "3-4-5 triangle");
         }
         other => panic!("expected Moved, got {:?}", other),
     }

@@ -58,16 +58,16 @@ impl HilbertMapper {
 
     /// Map normalized [0, 1] fixed-point coordinates to a Hilbert index.
     ///
-    /// The exact path: coordinates arrive as Q64.64 and the axis scaling is a
-    /// fixed-point multiply, so the address a node receives — and therefore
-    /// its byte position in a meaning-addressed file — never passes through
-    /// floating point. `to_int` floors, and normalized inputs are
-    /// non-negative, so adding one half reproduces round-half-away-from-zero
-    /// exactly.
-    pub fn coords_to_index_fixed(&self, coords: &[FixedPoint]) -> HilbertIndex {
-        let zero = FixedPoint::from_int(0);
+    /// Values outside [0, 1] are clamped. Only the first `dims` values are used.
+    /// Coordinates arrive as Q64.64 and axis scaling is a fixed-point multiply,
+    /// so the address a node receives — and therefore its byte position in a
+    /// meaning-addressed file — never passes through floating point. `to_int`
+    /// floors, and normalized inputs are non-negative, so adding one half
+    /// reproduces round-half-away-from-zero exactly.
+    pub fn coords_to_index(&self, coords: &[FixedPoint]) -> HilbertIndex {
+        let zero = FixedPoint::ZERO;
         let one = FixedPoint::from_int(1);
-        let half = one / FixedPoint::from_int(2);
+        let half = FixedPoint::from_raw(1i128 << 63);
         let scale = FixedPoint::from_int(self.max_coord as i32);
 
         let mut axes: Vec<u32> = (0..self.dims)
@@ -81,29 +81,19 @@ impl HilbertMapper {
         self.axes_to_hilbert(&mut axes)
     }
 
-    /// Map normalized [0.0, 1.0] coordinates to a Hilbert index.
-    ///
-    /// Values outside [0, 1] are clamped. Only the first `dims` values are used.
-    ///
-    /// Prefer [`coords_to_index_fixed`](Self::coords_to_index_fixed) on any
-    /// path that decides file layout; this one exists for callers that only
-    /// have floats.
-    pub fn coords_to_index(&self, coords: &[f64]) -> HilbertIndex {
-        let mut axes: Vec<u32> = (0..self.dims)
-            .map(|i| {
-                let v = coords.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                (v * self.max_coord as f64).round() as u32
-            })
-            .collect();
-
-        self.axes_to_hilbert(&mut axes)
+    /// Alias for [`coords_to_index`](Self::coords_to_index) kept for
+    /// backwards source compatibility with callers written against the
+    /// pre-Q64.64 API.
+    pub fn coords_to_index_fixed(&self, coords: &[FixedPoint]) -> HilbertIndex {
+        self.coords_to_index(coords)
     }
 
-    /// Map a Hilbert index back to normalized [0.0, 1.0] coordinates.
-    pub fn index_to_coords(&self, index: &HilbertIndex) -> Vec<f64> {
+    /// Map a Hilbert index back to normalized [0, 1] fixed-point coordinates.
+    pub fn index_to_coords(&self, index: &HilbertIndex) -> Vec<FixedPoint> {
         let axes = self.hilbert_to_axes(index);
+        let scale = FixedPoint::from_int(self.max_coord as i32);
         axes.iter()
-            .map(|&a| a as f64 / self.max_coord as f64)
+            .map(|&a| FixedPoint::from_int(a as i32) / scale)
             .collect()
     }
 
@@ -231,24 +221,30 @@ impl HilbertMapper {
 mod tests {
     use super::*;
 
+    fn fp(vals: &[&str]) -> Vec<FixedPoint> {
+        vals.iter().map(|s| FixedPoint::from_str(s)).collect()
+    }
+
     #[test]
     fn roundtrip_2d() {
         let h = HilbertMapper::new(2, 8);
-        let coords = vec![0.3, 0.7];
+        let coords = fp(&["0.3", "0.7"]);
         let idx = h.coords_to_index(&coords);
         let back = h.index_to_coords(&idx);
-        assert!((back[0] - coords[0]).abs() < 0.01);
-        assert!((back[1] - coords[1]).abs() < 0.01);
+        let tol = FixedPoint::from_str("0.01");
+        assert!((back[0] - coords[0]).abs() < tol);
+        assert!((back[1] - coords[1]).abs() < tol);
     }
 
     #[test]
     fn roundtrip_3d() {
         let h = HilbertMapper::new(3, 10);
-        let coords = vec![0.5, 0.25, 0.75];
+        let coords = fp(&["0.5", "0.25", "0.75"]);
         let idx = h.coords_to_index(&coords);
         let back = h.index_to_coords(&idx);
+        let tol = FixedPoint::from_str("0.002");
         for i in 0..3 {
-            assert!((back[i] - coords[i]).abs() < 0.002,
+            assert!((back[i] - coords[i]).abs() < tol,
                 "dim {} mismatch: {} vs {}", i, back[i], coords[i]);
         }
     }
@@ -257,9 +253,9 @@ mod tests {
     fn locality_2d() {
         // Nearby points should get nearby indices
         let h = HilbertMapper::new(2, 12);
-        let a = h.coords_to_index(&[0.50, 0.50]);
-        let b = h.coords_to_index(&[0.51, 0.50]);
-        let c = h.coords_to_index(&[0.90, 0.10]); // far away
+        let a = h.coords_to_index(&fp(&["0.50", "0.50"]));
+        let b = h.coords_to_index(&fp(&["0.51", "0.50"]));
+        let c = h.coords_to_index(&fp(&["0.90", "0.10"])); // far away
 
         let dist_ab = (a.0 as i128 - b.0 as i128).unsigned_abs();
         let dist_ac = (a.0 as i128 - c.0 as i128).unsigned_abs();
@@ -270,7 +266,7 @@ mod tests {
     #[test]
     fn origin_is_zero() {
         let h = HilbertMapper::new(3, 8);
-        let origin = h.coords_to_index(&[0.0, 0.0, 0.0]);
+        let origin = h.coords_to_index(&[FixedPoint::ZERO; 3]);
         assert_eq!(origin.0, 0);
     }
 
@@ -279,7 +275,12 @@ mod tests {
         // All indices must fit within dims*bits
         let h = HilbertMapper::new(3, 8);
         let max_index = (1u128 << (3 * 8)) - 1;
-        for coords in [[1.0,1.0,1.0],[0.0,1.0,0.0],[1.0,0.0,1.0],[0.5,0.5,0.5]] {
+        for coords in [
+            fp(&["1", "1", "1"]),
+            fp(&["0", "1", "0"]),
+            fp(&["1", "0", "1"]),
+            fp(&["0.5", "0.5", "0.5"]),
+        ] {
             let idx = h.coords_to_index(&coords);
             assert!(idx.0 <= max_index, "index {} exceeds max {}", idx.0, max_index);
         }
@@ -288,7 +289,7 @@ mod tests {
     #[test]
     fn chunk_offset() {
         let h = HilbertMapper::new(3, 8);
-        let idx = h.coords_to_index(&[0.5, 0.5, 0.5]);
+        let idx = h.coords_to_index(&fp(&["0.5", "0.5", "0.5"]));
         let offset = idx.chunk_offset(4096); // 4KB chunks
         assert!(offset > 0);
     }
@@ -297,7 +298,7 @@ mod tests {
     fn deterministic() {
         // Same coords always produce same index
         let h = HilbertMapper::new(4, 10);
-        let coords = vec![0.33, 0.66, 0.11, 0.88];
+        let coords = fp(&["0.33", "0.66", "0.11", "0.88"]);
         let a = h.coords_to_index(&coords);
         let b = h.coords_to_index(&coords);
         assert_eq!(a, b);

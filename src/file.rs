@@ -138,6 +138,17 @@ pub enum WalTail {
     },
 }
 
+/// Summary of a byte-level erasure ([`Horon::purge`] / [`Horon::purge_prefix`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PurgeReport {
+    /// Number of live keys removed from the current store before compaction.
+    pub removed_live: usize,
+    /// Number of archived history sidecar segments (`.hNNNNNN`) rewritten.
+    pub scrubbed_segments: usize,
+    /// Number of archived WAL entries scrubbed from history sidecars.
+    pub removed_history_entries: usize,
+}
+
 /// Configuration for Horon.
 pub struct HoronConfig {
     /// Structural dimension for the Poincaré disk (default: 4).
@@ -212,12 +223,13 @@ pub struct HoronConfig {
     pub meaning_addressed: bool,
     /// Global normalization bounds (min, max) applied to every user semantic
     /// dimension for meaning-addressed placement. Must be stable for the
-    /// file's lifetime — they define the address space. Default (0.0, 1.0).
-    /// Note: `f64` here is dictated by the format, not by the API — the v3
-    /// bounds section stores these as f64 LE pairs (see `docs/HTT_FORMAT.md`
-    /// §1). Everything else in the public surface takes and returns
-    /// `FixedPoint`; changing this one would be a format revision.
-    pub semantic_bounds: (f64, f64),
+    /// file's lifetime — they define the address space. Default `(0, 1)`.
+    ///
+    /// Note: the v3 on-disk bounds section stores these as f64 LE pairs
+    /// (`docs/HTT_FORMAT.md` §1); values are converted once at the file
+    /// boundary (and canonicalized on creation so in-memory addresses match
+    /// post-reopen byte-for-byte). All compute stays in Q64.64.
+    pub semantic_bounds: (FixedPoint, FixedPoint),
     /// WAL history retention across compaction (default: `Off` —
     /// byte-identical to pre-epochs behavior). See [`HistoryRetention`].
     pub history_retention: HistoryRetention,
@@ -247,6 +259,17 @@ pub struct HoronConfig {
     /// rejects out-of-range user dims and (without GACL) nonzero reserved
     /// dims. Requires `semantic_dims > 16`.
     pub quantized_semantic: bool,
+    /// Optional timeout to wait for the exclusive write lock when opening
+    /// a `.htt` file (default: `None` = immediate non-blocking fail-fast
+    /// with [`HoronError::Locked`]).
+    ///
+    /// When set to `Some(duration)`, `Horon::open_with_config` retries
+    /// acquiring the advisory `flock` with short backoff until `duration`
+    /// elapses, re-opening the path if a concurrent compaction atomically
+    /// replaced the underlying inode. Pair with short write sessions
+    /// ([`Horon::with_write_session`] or [`Horon::close`]) so multiple
+    /// processes can share one `.htt` file cleanly without colliding.
+    pub lock_timeout: Option<Duration>,
 }
 
 impl Default for HoronConfig {
@@ -265,10 +288,11 @@ impl Default for HoronConfig {
             lazy_geometry: false,
             partial_reads: false,
             meaning_addressed: false,
-            semantic_bounds: (0.0, 1.0),
+            semantic_bounds: (FixedPoint::ZERO, FixedPoint::from_int(1)),
             history_retention: HistoryRetention::Off,
             approximate_semantic: false,
             quantized_semantic: false,
+            lock_timeout: None,
         }
     }
 }
@@ -466,6 +490,54 @@ impl Horon {
         Ok(Self { core })
     }
 
+    /// Run a short write session on `path`, flushing and releasing the
+    /// exclusive write lock deterministically when the closure returns.
+    ///
+    /// Designed for multi-process architectures (e.g., an ingest daemon plus
+    /// CLI tools sharing one `.htt` file): combine with
+    /// `HoronConfig { lock_timeout: Some(Duration::from_secs(5)), ..Default::default() }`
+    /// so competing writers wait briefly for the handoff instead of failing
+    /// immediately with [`HoronError::Locked`].
+    pub fn with_write_session<P, F, R>(
+        path: P,
+        config: HoronConfig,
+        f: F,
+    ) -> HoronResult<R>
+    where
+        P: AsRef<Path>,
+        F: FnOnce(&Horon) -> HoronResult<R>,
+    {
+        let gf = Self::open_with_config(path, config)?;
+        let res = f(&gf);
+        let close_res = gf.close();
+        match (res, close_res) {
+            (Ok(val), Ok(())) => Ok(val),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+        }
+    }
+
+    /// Flush pending WAL entries, sync the file (unless `DurabilityMode::Relaxed`),
+    /// and drop this handle, releasing the exclusive write lock immediately
+    /// under [`AutoCompactMode::Sync`].
+    ///
+    /// Unlike `Drop`, any flush or sync error is returned to the caller.
+    pub fn close(self) -> HoronResult<()> {
+        let flush_res = {
+            let mut wal = self.core.wal.lock().unwrap_or_else(|e| e.into_inner());
+            let r1 = wal.flush_pending();
+            let r2 = wal.file.flush().map_err(HoronError::from);
+            let r3 = if wal.durability != DurabilityMode::Relaxed {
+                wal.file.sync_all().map_err(HoronError::from)
+            } else {
+                Ok(())
+            };
+            r1.and(r2).and(r3)
+        };
+        drop(self);
+        flush_res
+    }
+
     /// Compute the Euclidean distance between two raw semantic coordinate
     /// vectors across a dimensional slice, without touching any store.
     ///
@@ -506,8 +578,9 @@ pub struct HoronCore {
     partial: Option<PartialState>,
     /// `Some(min, max)` when the file is meaning-addressed (format v3):
     /// the global normalization bounds read from / written to the bounds
-    /// section. Immutable for the file's lifetime.
-    ma_bounds: Option<(f64, f64)>,
+    /// section (canonicalized to Q64.64 at the file boundary). Immutable for
+    /// the file's lifetime.
+    ma_bounds: Option<(FixedPoint, FixedPoint)>,
     /// Current epoch counter. 0 = no epoch ever sealed. Restored from
     /// WAL replay (`OP_EPOCH` entries) at open; survives compaction via a
     /// re-stamped marker in the fresh WAL.
@@ -517,6 +590,44 @@ pub struct HoronCore {
 const MAX_HILBERT_DIMS: usize = 8;
 const HILBERT_BITS: u32 = 12;
 
+/// Cached Q64.64 degenerate-range epsilon (`1e-12`) for Hilbert normalization.
+fn hilbert_epsilon() -> FixedPoint {
+    static EPS: OnceLock<FixedPoint> = OnceLock::new();
+    *EPS.get_or_init(|| FixedPoint::from_str("0.000000000001"))
+}
+
+/// Normalize a hierarchical key identically to the engine: leading `/`,
+/// collapse consecutive `//`, strip trailing `/` except for root `"/"`.
+fn normalize_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len() + 1);
+    out.push('/');
+    let mut prev_slash = true;
+    for ch in key.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    if out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+/// Map only the immutable prefix `[0, snap_end)` of `file` so the mmap never
+/// covers the mutable WAL tail.
+fn map_snapshot_prefix(file: &File, snap_end: usize) -> HoronResult<memmap2::Mmap> {
+    let mut opts = memmap2::MmapOptions::new();
+    opts.len(snap_end);
+    let mmap = unsafe { opts.map(file)? };
+    Ok(mmap)
+}
+
 /// Number of addressed user dims for a given semantic_dims count.
 fn addressed_dims(semantic_dims: usize) -> usize {
     semantic_dims
@@ -525,41 +636,33 @@ fn addressed_dims(semantic_dims: usize) -> usize {
 }
 
 /// Decode the addressed user dims (16+, capped at 8) of a raw semantic
-/// vector into f64 values.
+/// vector into Q64.64 `FixedPoint` values.
 fn decode_user_dims(sem: &[u8], semantic_dims: usize) -> Vec<FixedPoint> {
     (0..addressed_dims(semantic_dims))
         .map(|d| {
             let start = (DIM_USER_DEFINED_START + d) * 16;
             let end = start + 16;
             if sem.len() >= end {
-                // Straight from the stored Q64.64 raw. The old path divided
-                // by 2^64 into an f64 and lost roughly half the bits, so two
-                // distinct stored coordinates could collapse onto the same
-                // address.
+                // Straight from the stored Q64.64 raw.
                 FixedPoint::from_raw(i128::from_le_bytes(sem[start..end].try_into().unwrap()))
             } else {
-                FixedPoint::from_int(0)
+                FixedPoint::ZERO
             }
         })
         .collect()
 }
 
 /// Map raw user-dim values to a Hilbert address under global bounds.
-fn hilbert_from_values(vals: &[FixedPoint], bounds: (f64, f64)) -> u128 {
+fn hilbert_from_values(vals: &[FixedPoint], bounds: (FixedPoint, FixedPoint)) -> u128 {
     if vals.is_empty() {
         return 0;
     }
-    // The bounds are f64 because the v3 bounds section stores them that way
-    // (see docs/HTT_FORMAT.md §1). They are converted once, here, and every
-    // subsequent operation is fixed point — so the address is a function of
-    // the stored coordinates rather than of float arithmetic.
-    let lo = FixedPoint::from_f64(bounds.0);
-    let hi = FixedPoint::from_f64(bounds.1);
+    let (lo, hi) = bounds;
     let range = hi - lo;
-    let zero = FixedPoint::from_int(0);
+    let zero = FixedPoint::ZERO;
     let one = FixedPoint::from_int(1);
-    let half = one / FixedPoint::from_int(2);
-    let epsilon = FixedPoint::from_f64(1e-12);
+    let half = FixedPoint::from_raw(1i128 << 63);
+    let epsilon = hilbert_epsilon();
 
     let norm: Vec<FixedPoint> = vals
         .iter()
@@ -573,46 +676,58 @@ fn hilbert_from_values(vals: &[FixedPoint], bounds: (f64, f64)) -> u128 {
         })
         .collect();
     HilbertMapper::new(vals.len(), HILBERT_BITS)
-        .coords_to_index_fixed(&norm)
+        .coords_to_index(&norm)
         .value()
 }
 
-/// Decode a dimension slice of a raw Q64.64 coordinate vector.
-///
-/// Mirrors the engine's `decode_semantic_slice`. Kept here so a ranking loop
-/// can hoist the (constant) query decode out of the per-candidate path.
-fn decode_dim_slice(coords: &[u8], r: &std::ops::Range<usize>) -> Vec<FixedPoint> {
-    r.clone()
-        .map(|dim| {
-            let start = dim * 16;
-            let end = start + 16;
-            if coords.len() >= end {
-                FixedPoint::from_raw(i128::from_le_bytes(coords[start..end].try_into().unwrap()))
-            } else {
-                FixedPoint::from_int(0)
-            }
-        })
-        .collect()
+/// Decode a dimension slice of a raw Q64.64 coordinate vector into a reusable
+/// buffer, avoiding per-candidate allocations in ranking loops.
+fn decode_dim_slice_into(
+    coords: &[u8],
+    r: &std::ops::Range<usize>,
+    out: &mut Vec<FixedPoint>,
+) {
+    out.clear();
+    for dim in r.clone() {
+        let start = dim * 16;
+        let end = start + 16;
+        if coords.len() >= end {
+            out.push(FixedPoint::from_raw(i128::from_le_bytes(
+                coords[start..end].try_into().unwrap(),
+            )));
+        } else {
+            out.push(FixedPoint::ZERO);
+        }
+    }
 }
 
-/// Squared distance between a pre-decoded query slice and raw candidate bytes.
+/// Decode a dimension slice of a raw Q64.64 coordinate vector.
+fn decode_dim_slice(coords: &[u8], r: &std::ops::Range<usize>) -> Vec<FixedPoint> {
+    let mut out = Vec::with_capacity(r.len());
+    decode_dim_slice_into(coords, r, &mut out);
+    out
+}
+
+/// Squared distance between a pre-decoded query slice and raw candidate bytes,
+/// reusing `scratch` to eliminate per-candidate allocations.
 ///
 /// Ranking-only kernel: sqrt is monotone, so ordering by this is identical to
-/// ordering by the true distance, at ~150 ns instead of ~23 us. Callers must
-/// convert the survivors before returning distances to a user.
-fn semantic_distance_sq(
+/// ordering by the true distance. Callers must convert the survivors before
+/// returning distances to a user.
+fn semantic_distance_sq_with_scratch(
     qv: &[FixedPoint],
     coords: &[u8],
     r: &std::ops::Range<usize>,
+    scratch: &mut Vec<FixedPoint>,
 ) -> FixedPoint {
-    let cv = decode_dim_slice(coords, r);
-    g_math::fixed_point::imperative::fused::euclidean_distance_squared(qv, &cv)
+    decode_dim_slice_into(coords, r, scratch);
+    g_math::fixed_point::imperative::fused::euclidean_distance_squared(qv, scratch)
 }
 
 /// Compute the global-bounds Hilbert address of a semantic coordinate
 /// vector (user dims 16+, capped at 8 axes, 12 bits per axis). This is THE
 /// meaning→location function of format v3.
-fn global_hilbert(sem: &[u8], semantic_dims: usize, bounds: (f64, f64)) -> u128 {
+fn global_hilbert(sem: &[u8], semantic_dims: usize, bounds: (FixedPoint, FixedPoint)) -> u128 {
     hilbert_from_values(&decode_user_dims(sem, semantic_dims), bounds)
 }
 
@@ -667,7 +782,7 @@ impl HoronCore {
                 )));
             }
             let (lo, hi) = config.semantic_bounds;
-            if !(hi > lo) {
+            if !(hi > lo) || !lo.to_f64().is_finite() || !hi.to_f64().is_finite() {
                 return Err(HoronError::Config(
                     "semantic_bounds must satisfy max > min".into(),
                 ));
@@ -676,13 +791,27 @@ impl HoronCore {
         Ok(())
     }
 
+    /// Canonicalize bounds through the v3 on-disk f64 pair encoding so
+    /// in-memory Hilbert addresses match post-reopen byte-for-byte.
+    fn canonical_bounds(bounds: (FixedPoint, FixedPoint)) -> (FixedPoint, FixedPoint) {
+        (
+            FixedPoint::from_f64(bounds.0.to_f64()),
+            FixedPoint::from_f64(bounds.1.to_f64()),
+        )
+    }
+
     /// Serialize the bounds section (v3): user_dims × (min f64 LE, max f64 LE).
-    fn bounds_section_bytes(semantic_dims: usize, bounds: (f64, f64)) -> Vec<u8> {
+    fn bounds_section_bytes(
+        semantic_dims: usize,
+        bounds: (FixedPoint, FixedPoint),
+    ) -> Vec<u8> {
         let user_dims = semantic_dims.saturating_sub(DIM_USER_DEFINED_START);
+        let lo = bounds.0.to_f64();
+        let hi = bounds.1.to_f64();
         let mut out = Vec::with_capacity(user_dims * 16);
         for _ in 0..user_dims {
-            out.extend_from_slice(&bounds.0.to_le_bytes());
-            out.extend_from_slice(&bounds.1.to_le_bytes());
+            out.extend_from_slice(&lo.to_le_bytes());
+            out.extend_from_slice(&hi.to_le_bytes());
         }
         out
     }
@@ -690,7 +819,7 @@ impl HoronCore {
     fn read_bounds_section(
         file: &mut File,
         semantic_dims: usize,
-    ) -> HoronResult<(f64, f64)> {
+    ) -> HoronResult<(FixedPoint, FixedPoint)> {
         use std::io::Read;
         let user_dims = semantic_dims.saturating_sub(DIM_USER_DEFINED_START);
         let mut buf = vec![0u8; user_dims * 16];
@@ -700,7 +829,8 @@ impl HoronCore {
                 "meaning-addressed file with no user semantic dims".into(),
             ));
         }
-        // Uniform bounds today: read dim 0 (all dims written identical).
+        // Uniform bounds today: read dim 0 (all dims written identical) and
+        // convert once at the format boundary into Q64.64.
         let lo = f64::from_le_bytes(buf[0..8].try_into().unwrap());
         let hi = f64::from_le_bytes(buf[8..16].try_into().unwrap());
         if !(hi > lo) || !lo.is_finite() || !hi.is_finite() {
@@ -708,7 +838,7 @@ impl HoronCore {
                 "corrupt bounds section (max <= min or non-finite)".into(),
             ));
         }
-        Ok((lo, hi))
+        Ok((FixedPoint::from_f64(lo), FixedPoint::from_f64(hi)))
     }
 
     fn create_new(path: &Path, config: HoronConfig) -> HoronResult<Self> {
@@ -731,15 +861,14 @@ impl HoronCore {
         }
         let layout = SemLayout::from_header(&header);
 
-        // Open WITHOUT truncating, take the advisory lock, then truncate.
-        // Truncating before the lock let a create/create race destroy the
-        // winner's freshly written header (hardening audit).
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(path)?;
-        try_lock_exclusive(&file, path)?;
+        // Open WITHOUT truncating, take the advisory lock (waiting up to
+        // `lock_timeout` if configured), and verify inode identity. If another
+        // process created and populated the file while we waited, open it as an
+        // existing file instead of destroying their header.
+        let mut file = open_and_lock_exclusive(path, true, config.lock_timeout)?;
+        if file.metadata()?.len() > 0 {
+            return Self::open_existing_locked(path, file, &config);
+        }
         file.set_len(0)?;
         cleanup_orphan_tmp(path);
 
@@ -757,16 +886,18 @@ impl HoronCore {
         file.sync_all()?;
         fsync_dir(path)?;
 
-        let ma_bounds = config.meaning_addressed.then_some(config.semantic_bounds);
+        let ma_bounds = config
+            .meaning_addressed
+            .then(|| Self::canonical_bounds(config.semantic_bounds));
         // A fresh file has an empty snapshot; partial mode starts with an
-        // empty view over it.
+        // empty view over the immutable snapshot prefix only.
         let partial = if config.partial_reads {
-            let mmap = unsafe { memmap2::Mmap::map(&file)? };
             let raw_start = HEADER_SIZE
                 + ma_bounds.map_or(0, |_| {
                     (config.semantic_dims as usize - DIM_USER_DEFINED_START) * 16
                 })
                 + SNAP_HEADER_SIZE;
+            let mmap = map_snapshot_prefix(&file, raw_start)?;
             let view = SnapView::scan(mmap, raw_start, 0, 0, layout, None)?;
             Some(PartialState {
                 view: RwLock::new(view),
@@ -819,11 +950,11 @@ impl HoronCore {
     }
 
     fn open_existing(path: &Path, config: &HoronConfig) -> HoronResult<Self> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?;
-        try_lock_exclusive(&file, path)?;
+        let file = open_and_lock_exclusive(path, false, config.lock_timeout)?;
+        Self::open_existing_locked(path, file, config)
+    }
+
+    fn open_existing_locked(path: &Path, mut file: File, config: &HoronConfig) -> HoronResult<Self> {
         cleanup_orphan_tmp(path);
 
         let mut header_bytes = [0u8; HEADER_SIZE];
@@ -933,6 +1064,7 @@ impl HoronCore {
             semantic_bounds: ma_bounds.unwrap_or(config.semantic_bounds),
             history_retention: config.history_retention,
             quantized_semantic: header.quantized_semantic(),
+            lock_timeout: config.lock_timeout,
         };
 
         let wal = WalWriter {
@@ -976,7 +1108,7 @@ impl HoronCore {
         path: &Path,
         mut file: File,
         header: GeoHeader,
-        ma_bounds: Option<(f64, f64)>,
+        ma_bounds: Option<(FixedPoint, FixedPoint)>,
         config: &HoronConfig,
     ) -> HoronResult<Self> {
         use std::io::Read;
@@ -1005,7 +1137,16 @@ impl HoronCore {
         }
 
         let raw_start = file.stream_position()? as usize;
-        file.seek(SeekFrom::Start((raw_start + snap_byte_len) as u64))?;
+        let snap_end = raw_start.checked_add(snap_byte_len).ok_or_else(|| {
+            HoronError::InvalidFormat("snapshot end offset overflow".into())
+        })?;
+        let file_len = file.metadata()?.len() as usize;
+        if snap_end > file_len {
+            return Err(HoronError::InvalidFormat(
+                "snapshot region exceeds file length".into(),
+            ));
+        }
+        file.seek(SeekFrom::Start(snap_end as u64))?;
         let stored_crc = if snapshot_has_crc {
             file.read_exact(&mut b4)?;
             Some(u32::from_le_bytes(b4))
@@ -1015,13 +1156,15 @@ impl HoronCore {
         let (wal_entry_count, wal_base_seq) = wal::read_wal_header(&mut file)?;
         let wal_data_offset = file.stream_position()?;
 
-        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        // Map strictly the immutable snapshot prefix `[0, snap_end)` so the
+        // mapping never overlaps the mutable WAL tail (or torn-tail truncation).
+        let mmap = map_snapshot_prefix(&file, snap_end)?;
 
         // Verify the snapshot CRC by streaming over the mmap — one
         // sequential pass, no heap materialization. (The structural scan
         // below touches the same pages anyway.)
         if let Some(stored) = stored_crc {
-            let region = mmap.get(raw_start..raw_start + snap_byte_len).ok_or_else(|| {
+            let region = mmap.get(raw_start..snap_end).ok_or_else(|| {
                 HoronError::InvalidFormat("snapshot region exceeds file length".into())
             })?;
             let computed = crc32fast::hash(region);
@@ -1114,6 +1257,7 @@ impl HoronCore {
             semantic_bounds: ma_bounds.unwrap_or(config.semantic_bounds),
             history_retention: config.history_retention,
             quantized_semantic: header.quantized_semantic(),
+            lock_timeout: config.lock_timeout,
         };
 
         let wal_writer = WalWriter {
@@ -1403,52 +1547,56 @@ impl HoronCore {
     }
 
     fn put_inner(&self, key: &str, data: &[u8], geometry: bool) -> HoronResult<()> {
-        Self::validate_write(key, data.len(), None)?;
-        let is_update = self.exists_inner(key);
-        // Inserting under a fresh path implicitly creates the ancestors. Those
-        // creations must reach the WAL as explicit entries, or a replica built
-        // by tailing the WAL is missing nodes the primary has ("the file is
-        // the replication protocol" requires the log to describe all state).
-        let new_ancestors: Vec<String> = if is_update {
-            Vec::new()
-        } else {
-            Self::ancestor_paths(key)
-                .into_iter()
-                .filter(|ancestor| !self.exists_inner(ancestor))
-                .collect()
-        };
-        // For updates, check write access on existing node.
-        // For inserts, node has no bands yet → public → always allowed.
-        if is_update {
-            self.check_write(key)?;
-        }
-        if let Some(p) = &self.partial {
-            // Promote a snapshot-resident node first so its metadata and
-            // semantics survive the update, then write data-only (no
-            // geometry in partial mode) and clear any tombstone.
-            {
-                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-                let _ = promote_from_view(&self.store, &view, key);
-                ensure_ancestors(&self.store, &view, key);
-            }
-            Store::put_data_only(&self.store, key, data)?;
-            p.tombstones.write().unwrap_or_else(|e| e.into_inner()).remove(key);
-        } else if geometry {
-            self.store.put(key, data)?;
-        } else {
-            self.store.put_data_only(key, data)?;
-        }
+        let key = normalize_key(key);
+        Self::validate_write(&key, data.len(), None)?;
 
+        // Hold the WAL mutex across existence-check, Store mutation, and WAL
+        // append so concurrent writers on the same key always apply to memory
+        // and the WAL in the exact same order (eliminates concurrent upsert
+        // duplicate-INSERT loss and put-vs-remove ordering inversion).
+        // Lock hierarchy: wal -> partial.view -> partial.tombstones.
         let should_compact = {
             let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+            let is_update = self.exists_inner(&key);
+            // Inserting under a fresh path implicitly creates the ancestors. Those
+            // creations must reach the WAL as explicit entries, or a replica built
+            // by tailing the WAL is missing nodes the primary has ("the file is
+            // the replication protocol" requires the log to describe all state).
+            let new_ancestors: Vec<String> = if is_update {
+                Vec::new()
+            } else {
+                Self::ancestor_paths(&key)
+                    .into_iter()
+                    .filter(|ancestor| !self.exists_inner(ancestor))
+                    .collect()
+            };
+            // For updates, check write access on existing node.
+            // For inserts, node has no bands yet → public → always allowed.
+            if is_update {
+                self.check_write(&key)?;
+            }
+            if let Some(p) = &self.partial {
+                // Promote a live snapshot-resident node first so its metadata and
+                // semantics survive an update (tombstoned nodes are NOT promoted,
+                // so a re-insert after delete starts clean), then write data-only
+                // and clear any tombstone.
+                {
+                    let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                    let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
+                    let _ = promote_from_view(&self.store, &view, &tombs, &key);
+                    ensure_ancestors(&self.store, &view, &key);
+                    Store::put_data_only(&self.store, &key, data)?;
+                    tombs.remove(&key);
+                }
+            } else if geometry {
+                self.store.put(&key, data)?;
+            } else {
+                self.store.put_data_only(&key, data)?;
+            }
+
             let sem_bytes = self.header.semantic_dims as usize * 16;
             // Log the ancestors this put created, parents-first, before the
             // leaf's own entry (replay requires parents before children).
-            // Metadata mirrors what compaction persists for these nodes:
-            // synthesized wall-clock fields filtered, the rest sorted for
-            // deterministic bytes. A concurrent sibling put can race us into
-            // logging the same ancestor twice — replay skips the duplicate
-            // (AlreadyExists is tolerated there for exactly this shape).
             for ancestor in &new_ancestors {
                 let mut metadata: Vec<(String, String)> = self
                     .store
@@ -1477,7 +1625,7 @@ impl HoronCore {
                 WalEntry {
                     seq: wal.next_seq,
                     op: OP_UPDATE,
-                    key: key.to_string(),
+                    key: key.clone(),
                     payload: WalPayload::Update {
                         data: data.to_vec(),
                         metadata: vec![],
@@ -1487,9 +1635,9 @@ impl HoronCore {
                 WalEntry {
                     seq: wal.next_seq,
                     op: OP_INSERT,
-                    key: key.to_string(),
+                    key: key.clone(),
                     payload: WalPayload::Insert(NodeEntry {
-                        key: key.to_string(),
+                        key: key.clone(),
                         data: data.to_vec(),
                         metadata: vec![],
                         semantic_coords: vec![0u8; sem_bytes],
@@ -1513,50 +1661,45 @@ impl HoronCore {
     /// Retrieve data by key. Lock-free (in-memory via DashMap).
     /// Returns `AccessDenied` if GACL is active and credentials lack read access.
     pub fn get(&self, key: &str) -> HoronResult<Vec<u8>> {
-        self.check_read(key)?;
+        let key = normalize_key(key);
+        self.check_read(&key)?;
         if let Some(p) = &self.partial {
-            return partial_get(&self.store, p, key);
+            return partial_get(&self.store, p, &key);
         }
-        Ok(self.store.get(key)?)
+        Ok(self.store.get(&key)?)
     }
 
     /// Remove a key. Thread-safe.
     /// Returns `AccessDenied` if GACL is active and credentials lack write access.
     pub fn remove(&self, key: &str) -> HoronResult<()> {
-        self.check_write(key)?;
-        if let Some(p) = &self.partial {
-            let in_store = self.store.exists(key);
-            let in_snapshot = {
-                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-                view.by_key.contains_key(key)
-            };
-            let tombstoned = p
-                .tombstones
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(key);
-            if !in_store && (!in_snapshot || tombstoned) {
-                return Err(HoronError::Store(
-                    horon_engine::store::StoreError::NotFound(key.to_string()),
-                ));
-            }
-            if in_store {
-                self.store.remove(key)?;
-            }
-            p.tombstones
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key.to_string());
-        } else {
-            self.store.remove(key)?;
-        }
+        let key = normalize_key(key);
+        self.check_write(&key)?;
 
         let should_compact = {
             let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = &self.partial {
+                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
+                let in_store = self.store.exists(&key);
+                let in_snapshot = view.by_key.contains_key(&key);
+                let tombstoned = tombs.contains(&key);
+                if !in_store && (!in_snapshot || tombstoned) {
+                    return Err(HoronError::Store(
+                        horon_engine::store::StoreError::NotFound(key),
+                    ));
+                }
+                if in_store {
+                    self.store.remove(&key)?;
+                }
+                tombs.insert(key.clone());
+            } else {
+                self.store.remove(&key)?;
+            }
+
             let entry = WalEntry {
                 seq: wal.next_seq,
                 op: OP_DELETE,
-                key: key.to_string(),
+                key,
                 payload: WalPayload::Delete,
             };
             wal.append(&entry)?;
@@ -1573,13 +1716,160 @@ impl HoronCore {
         Ok(())
     }
 
+    /// Permanently erase a key's bytes from the live store, the on-disk `.htt`
+    /// file (snapshot and WAL), and every archived history sidecar segment
+    /// (`<file>.hNNNNNN`).
+    ///
+    /// Unlike [`remove`](Self::remove), which appends a WAL tombstone while
+    /// leaving prior payloads in the snapshot, WAL, and history sidecars,
+    /// `purge` removes the key from memory, forces a synchronous compaction
+    /// (omitting the key from any newly archived segment), and rewrites every
+    /// affected history sidecar crash-safely so no byte of the key's payload,
+    /// metadata, or semantic coordinates remains on disk.
+    ///
+    /// Succeeds even if `key` was already logically deleted via [`remove`](Self::remove)
+    /// (allowing compliance workflows to follow logical deletion with full
+    /// byte erasure). Epoch markers and all other keys remain intact.
+    pub fn purge(&self, key: &str) -> HoronResult<PurgeReport> {
+        let norm = normalize_key(key);
+        self.check_write(&norm)?;
+        self.purge_matching(|k| k == norm)
+    }
+
+    /// Permanently erase `prefix` and every descendant key under it from the
+    /// live store, the `.htt` file, and every archived history sidecar segment.
+    ///
+    /// See [`purge`](Self::purge) for full semantics.
+    pub fn purge_prefix(&self, prefix: &str) -> HoronResult<PurgeReport> {
+        let norm = normalize_key(prefix);
+        self.check_write(&norm)?;
+        let slash_prefix = if norm == "/" {
+            "/".to_string()
+        } else {
+            format!("{}/", norm)
+        };
+        self.purge_matching(|k| {
+            if norm == "/" {
+                true
+            } else {
+                k == norm || k.starts_with(&slash_prefix)
+            }
+        })
+    }
+
+    fn purge_matching<F>(&self, should_purge: F) -> HoronResult<PurgeReport>
+    where
+        F: Fn(&str) -> bool,
+    {
+        // Wait for any in-flight compaction so purge always owns the compaction
+        // slot and never silently skips rewriting the main file.
+        while self
+            .compacting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // RAII guard ensures `compacting` is always cleared even on error/panic.
+        struct CompactGuard<'a>(&'a AtomicBool);
+        impl Drop for CompactGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = CompactGuard(&self.compacting);
+
+        // Collect all live matching keys across overlay store + partial snapshot
+        // and verify GACL write permissions before mutating anything.
+        let mut live_keys: Vec<String> = self
+            .store
+            .list("/")?
+            .into_iter()
+            .filter(|k| should_purge(k))
+            .collect();
+        if let Some(p) = &self.partial {
+            let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+            let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
+            for loc in &view.entries {
+                if should_purge(&loc.key)
+                    && !tombs.contains(&loc.key)
+                    && !self.store.exists(&loc.key)
+                {
+                    live_keys.push(loc.key.clone());
+                }
+            }
+        }
+        // Sort deepest-first so children are removed before their parents.
+        live_keys.sort_by(|a, b| {
+            b.matches('/')
+                .count()
+                .cmp(&a.matches('/').count())
+                .then_with(|| a.cmp(b))
+        });
+        live_keys.dedup();
+        for k in &live_keys {
+            self.check_write(k)?;
+        }
+
+        // Remove live matching keys under WAL lock (no OP_DELETE appended — we
+        // immediately rewrite the whole file without these keys).
+        let mut removed_live = 0usize;
+        {
+            let _wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = &self.partial {
+                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
+                for k in &live_keys {
+                    let mut existed = false;
+                    if self.store.exists(k) {
+                        let _ = self.store.remove(k);
+                        existed = true;
+                    }
+                    if view.by_key.contains_key(k) && tombs.insert(k.clone()) {
+                        existed = true;
+                    }
+                    if existed {
+                        removed_live += 1;
+                    }
+                }
+            } else {
+                for k in &live_keys {
+                    if self.store.remove(k).is_ok() {
+                        removed_live += 1;
+                    }
+                }
+            }
+        }
+
+        // Compact the main file, filtering purged keys out of both any newly
+        // archived history segment and any concurrent WAL tail.
+        self.compact_inner_filtered(Some(&should_purge))?;
+
+        // Scrub all existing history sidecars (`<file>.hNNNNNN`) so no erased
+        // bytes remain in cold history either.
+        let layout = self.sem_layout();
+        let (scrubbed_segments, removed_history_entries) =
+            crate::history::scrub_segments(&self.path, layout, &should_purge)?;
+        if scrubbed_segments > 0 {
+            fsync_dir(&self.path)?;
+        }
+
+        Ok(PurgeReport {
+            removed_live,
+            scrubbed_segments,
+            removed_history_entries,
+        })
+    }
+
     /// Check if a key exists. Lock-free.
     /// When GACL is active, returns `false` for nodes the caller cannot read.
     pub fn exists(&self, key: &str) -> bool {
-        if !self.exists_inner(key) {
+        let key = normalize_key(key);
+        if !self.exists_inner(&key) {
             return false;
         }
-        self.check_read(key).is_ok()
+        self.check_read(&key).is_ok()
     }
 
     /// Existence across overlay store, tombstones, and mmap index.
@@ -1595,21 +1885,32 @@ impl HoronCore {
 
     /// Set metadata on a key. Thread-safe.
     /// Returns `AccessDenied` if GACL is active and credentials lack write access.
+    /// Rejects `_`-prefixed metadata keys (reserved for the `.htt` format,
+    /// e.g. `_child_index`).
     pub fn set_meta(&self, key: &str, name: &str, value: &str) -> HoronResult<()> {
-        Self::validate_write(key, 0, Some((name, value)))?;
-        self.check_write(key)?;
-        if let Some(p) = &self.partial {
-            let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-            promote_from_view(&self.store, &view, key)?;
+        let key = normalize_key(key);
+        if name.starts_with('_') {
+            return Err(HoronError::InvalidOperation(format!(
+                "metadata key '{}' is reserved: '_'-prefixed keys belong to the format",
+                name
+            )));
         }
-        self.store.set_meta(key, name, value)?;
+        Self::validate_write(&key, 0, Some((name, value)))?;
+        self.check_write(&key)?;
 
         let should_compact = {
             let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = &self.partial {
+                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
+                promote_from_view(&self.store, &view, &tombs, &key)?;
+            }
+            self.store.set_meta(&key, name, value)?;
+
             let entry = WalEntry {
                 seq: wal.next_seq,
                 op: OP_SET_META,
-                key: key.to_string(),
+                key,
                 payload: WalPayload::SetMeta {
                     meta_key: name.to_string(),
                     meta_value: value.to_string(),
@@ -1632,36 +1933,32 @@ impl HoronCore {
     /// Get metadata for a key. Lock-free.
     /// Returns `AccessDenied` if GACL is active and credentials lack read access.
     pub fn get_meta(&self, key: &str) -> HoronResult<HashMap<String, String>> {
-        self.check_read(key)?;
+        let key = normalize_key(key);
+        self.check_read(&key)?;
         if let Some(p) = &self.partial {
-            if self.store.exists(key) {
-                return Ok(self.store.get_meta(key)?);
+            if self.store.exists(&key) {
+                return Ok(self.store.get_meta(&key)?);
             }
-            if !p.tombstones.read().unwrap_or_else(|e| e.into_inner()).contains(key) {
-                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-                if let Some(&idx) = view.by_key.get(key) {
+            let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+            if !p.tombstones.read().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+                if let Some(&idx) = view.by_key.get(&key) {
                     let entry = view.decode(idx)?;
                     // Caller metadata only, matching the non-partial path.
-                    // This used to add `key` and `size`; the engine stopped
-                    // synthesising them in 0.8.0, so keeping them here would
-                    // make get_meta return a different shape depending on
-                    // whether partial reads happen to be on.
                     let map: HashMap<String, String> =
                         entry.metadata.into_iter().collect();
                     return Ok(map);
                 }
             }
             return Err(HoronError::Store(
-                horon_engine::store::StoreError::NotFound(key.to_string()),
+                horon_engine::store::StoreError::NotFound(key),
             ));
         }
-        Ok(self.store.get_meta(key)?)
+        Ok(self.store.get_meta(&key)?)
     }
 
     /// Set semantic coordinates on a key. Thread-safe.
     ///
     /// Coordinates are raw Q64.64 bytes (16 bytes per dimension).
-    /// Use `FixedPoint::from_f64(value).raw().to_le_bytes()` to encode each.
     /// Vectors shorter than `semantic_dims × 16` bytes are zero-extended;
     /// longer ones are rejected (the on-disk tail is fixed-size).
     ///
@@ -1669,8 +1966,9 @@ impl HoronCore {
     /// Note: this also gates changes to GACL bands (dims 0–11), preventing
     /// unauthorized users from opening up restricted nodes.
     pub fn set_semantic(&self, key: &str, coords: Vec<u8>) -> HoronResult<()> {
-        Self::validate_write(key, 0, None)?;
-        self.check_write(key)?;
+        let key = normalize_key(key);
+        Self::validate_write(&key, 0, None)?;
+        self.check_write(&key)?;
         let mut coords = coords;
         let layout = self.sem_layout();
         if layout.quantized {
@@ -1679,13 +1977,6 @@ impl HoronCore {
             // in-memory store equals the post-reload state byte-for-byte.
             layout.canonicalize(&mut coords)?;
         } else if coords.len() != layout.mem_bytes() {
-            // The WAL/snapshot tail is fixed-size (semantic_dims × 16 bytes):
-            // a shorter vector serialized verbatim would misalign the stream
-            // on replay (the reader consumes exactly the tail width), failing
-            // the next CRC and silently truncating every later committed
-            // write. Zero-extend short vectors — the documented decode
-            // semantics for missing dims — and reject oversized ones
-            // (truncation would drop data).
             if coords.len() > layout.mem_bytes() {
                 return Err(HoronError::InvalidOperation(format!(
                     "coords cover {} bytes but the file has {} semantic dims ({} bytes)",
@@ -1697,11 +1988,6 @@ impl HoronCore {
             coords.resize(layout.mem_bytes(), 0);
         }
         if coords.iter().all(|&b| b == 0) {
-            // The all-zero tail is the on-disk encoding of "not set": a node
-            // stored at the exact origin would silently lose its placement on
-            // reload (snapshot load and WAL replay both collapse zero tails).
-            // Refuse the write instead of storing a placement the file cannot
-            // represent.
             return Err(HoronError::InvalidOperation(
                 "all-zero semantic coordinates encode \"not set\" and cannot be stored as a \
                  placement; use clear_semantic() to remove a placement, or offset at least one \
@@ -1709,21 +1995,21 @@ impl HoronCore {
                     .to_string(),
             ));
         }
-        if let Some(p) = &self.partial {
-            let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-            promote_from_view(&self.store, &view, key)?;
-        }
-        self.store.set_semantic(key, coords.clone())?;
 
         let should_compact = {
             let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = &self.partial {
+                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
+                promote_from_view(&self.store, &view, &tombs, &key)?;
+            }
+            self.store.set_semantic(&key, coords.clone())?;
+
             let entry = WalEntry {
                 seq: wal.next_seq,
                 op: OP_SET_SEMANTIC,
-                key: key.to_string(),
-                payload: WalPayload::SetSemantic {
-                    coords: coords,
-                },
+                key,
+                payload: WalPayload::SetSemantic { coords },
             };
             wal.append(&entry)?;
             self.config.auto_compact_threshold > 0
@@ -1751,20 +2037,23 @@ impl HoronCore {
     /// a placement also removes the node's bands; re-establish them with
     /// [`set_semantic`](Self::set_semantic) if needed.
     pub fn clear_semantic(&self, key: &str) -> HoronResult<()> {
-        Self::validate_write(key, 0, None)?;
-        self.check_write(key)?;
-        if let Some(p) = &self.partial {
-            let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-            promote_from_view(&self.store, &view, key)?;
-        }
-        self.store.set_semantic(key, Vec::new())?;
+        let key = normalize_key(key);
+        Self::validate_write(&key, 0, None)?;
+        self.check_write(&key)?;
 
         let should_compact = {
             let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = &self.partial {
+                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
+                promote_from_view(&self.store, &view, &tombs, &key)?;
+            }
+            self.store.set_semantic(&key, Vec::new())?;
+
             let entry = WalEntry {
                 seq: wal.next_seq,
                 op: OP_SET_SEMANTIC,
-                key: key.to_string(),
+                key,
                 payload: WalPayload::SetSemantic {
                     coords: vec![0u8; self.sem_layout().mem_bytes()],
                 },
@@ -1786,20 +2075,22 @@ impl HoronCore {
     /// Returns raw Q64.64 bytes (16 bytes per dimension). Empty if not set.
     /// Returns `AccessDenied` if GACL is active and credentials lack read access.
     pub fn get_semantic(&self, key: &str) -> HoronResult<Vec<u8>> {
-        self.check_read(key)?;
+        let key = normalize_key(key);
+        self.check_read(&key)?;
         if let Some(p) = &self.partial {
-            return partial_get_semantic(&self.store, p, key);
+            return partial_get_semantic(&self.store, p, &key);
         }
-        Ok(self.store.get_semantic(key)?)
+        Ok(self.store.get_semantic(&key)?)
     }
 
     /// List immediate children. Lock-free.
     /// When GACL is active, only children the caller can read are returned.
     pub fn children(&self, path: &str) -> HoronResult<Vec<String>> {
+        let path = normalize_key(path);
         if let Some(p) = &self.partial {
-            return partial_children(&self.store, p, path);
+            return partial_children(&self.store, p, &path);
         }
-        let kids = self.store.children(path)?;
+        let kids = self.store.children(&path)?;
         Ok(self.filter_readable_paths(kids))
     }
 
@@ -1833,13 +2124,16 @@ impl HoronCore {
     }
 
     /// Find k nearest neighbors of an existing node. Lock-free.
-    /// When GACL is active, only accessible neighbors are returned.
+    /// When GACL is active, only accessible neighbors are returned and the
+    /// anchor node itself must be readable.
     pub fn neighbors(&self, path: &str, k: usize) -> HoronResult<Vec<String>> {
+        let path = normalize_key(path);
+        self.check_read(&path)?;
         if !self.gacl_active() {
-            return Ok(self.store.neighbors(path, k)?);
+            return Ok(self.store.neighbors(&path, k)?);
         }
         self.collect_k_readable(k, |p: &String| p.as_str(), |n| {
-            Ok(self.store.neighbors(path, n)?)
+            Ok(self.store.neighbors(&path, n)?)
         })
     }
 
@@ -1871,26 +2165,29 @@ impl HoronCore {
 
     /// Find k nearest nodes to an existing node by semantic dimensional distance.
     /// The queried node is excluded. Lock-free.
-    /// When GACL is active, only accessible nodes are returned.
+    /// When GACL is active, only accessible nodes are returned and the anchor
+    /// node itself must be readable.
     pub fn neighbors_semantic(
         &self,
         path: &str,
         k: usize,
         dim_range: std::ops::Range<usize>,
     ) -> HoronResult<Vec<(String, FixedPoint)>> {
+        let path = normalize_key(path);
+        self.check_read(&path)?;
         if self.partial.is_some() {
-            let coords = self.get_semantic(path)?;
+            let coords = self.get_semantic(&path)?;
             if coords.is_empty() {
                 return Ok(Vec::new());
             }
             let results = self.nearest_semantic_partial(&coords, k + 1, dim_range)?;
-            return Ok(results.into_iter().filter(|(key, _)| key != path).take(k).collect());
+            return Ok(results.into_iter().filter(|(key, _)| key != &path).take(k).collect());
         }
         if !self.gacl_active() {
-            return Ok(self.store.neighbors_semantic(path, k, dim_range)?);
+            return Ok(self.store.neighbors_semantic(&path, k, dim_range)?);
         }
         self.collect_k_readable(k, |(key, _): &(String, FixedPoint)| key.as_str(), |n| {
-            Ok(self.store.neighbors_semantic(path, n, dim_range.clone())?)
+            Ok(self.store.neighbors_semantic(&path, n, dim_range.clone())?)
         })
     }
 
@@ -1943,14 +2240,22 @@ impl HoronCore {
         z_threshold: FixedPoint,
         dim_range: std::ops::Range<usize>,
     ) -> HoronResult<Vec<SemanticOutlier>> {
+        if self.partial.is_some() {
+            return Err(HoronError::Config(
+                "find_outliers is not supported in partial_reads mode; open with lazy_geometry: true instead".into(),
+            ));
+        }
         let outliers = self.store.find_outliers(prefix, z_threshold, dim_range)?;
         Ok(self.retain_readable(outliers, |o| o.key.as_str()))
     }
 
     /// Find all nodes within a hyperbolic distance of an existing node.
-    /// Lock-free. When GACL is active, only accessible nodes are returned.
+    /// Lock-free. When GACL is active, only accessible nodes are returned and
+    /// the anchor node itself must be readable.
     pub fn find_within(&self, path: &str, radius: FixedPoint) -> HoronResult<Vec<String>> {
-        let keys = self.store.find_within(path, radius)?;
+        let path = normalize_key(path);
+        self.check_read(&path)?;
+        let keys = self.store.find_within(&path, radius)?;
         Ok(self.filter_readable_paths(keys))
     }
 
@@ -1960,8 +2265,9 @@ impl HoronCore {
     /// Returns `AccessDenied` if GACL is active and credentials lack read
     /// access.
     pub fn position(&self, key: &str) -> HoronResult<Vec<FixedPoint>> {
-        self.check_read(key)?;
-        Ok(self.store.position(key)?)
+        let key = normalize_key(key);
+        self.check_read(&key)?;
+        Ok(self.store.position(&key)?)
     }
 
     /// Number of stored entries (excludes root).
@@ -2030,7 +2336,7 @@ impl HoronCore {
 fn partial_nearest_semantic(
     overlay: &Store,
     p: &PartialState,
-    ma_bounds: Option<(f64, f64)>,
+    ma_bounds: Option<(FixedPoint, FixedPoint)>,
     allow_window: bool,
     query_coords: &[u8],
     k: usize,
@@ -2058,11 +2364,16 @@ fn partial_nearest_semantic(
         // `best` holds SQUARED distances until the survivors are converted.
         let mut best: Vec<(String, FixedPoint)> = Vec::new();
         let mut scanned = 0usize;
-        // Decode the query slice once; it is constant across the whole scan.
+        // Decode the query slice once; reuse one candidate scratch buffer across
+        // the entire scan so ranking performs zero per-candidate heap allocs.
         let qv = decode_dim_slice(query_coords, &dim_range);
+        let mut cv_scratch = Vec::with_capacity(dim_range.len());
 
-        let consider = |i: usize, view: &SnapView, best: &mut Vec<(String, FixedPoint)>,
-                            scanned: &mut usize| -> HoronResult<()> {
+        let mut consider = |i: usize,
+                            view: &SnapView,
+                            best: &mut Vec<(String, FixedPoint)>,
+                            scanned: &mut usize|
+         -> HoronResult<()> {
             let e = &view.entries[i];
             if tombs.contains(&e.key) || overlay.exists(&e.key) {
                 return Ok(()); // deleted or shadowed by the overlay
@@ -2073,16 +2384,13 @@ fn partial_nearest_semantic(
             }
             *scanned += 1;
             let layout = view.layout();
-            // Rank by SQUARED distance. sqrt is monotone, so the top-k is
-            // identical, and a Q64.64 sqrt costs ~23 us against ~150 ns for
-            // the squared kernel — 160x, and it is paid once per candidate.
-            // The k survivors are converted to true distances below, so the
-            // returned values are unchanged.
+            // Rank by SQUARED distance (sqrt is monotone; paid k times below
+            // instead of n times).
             let dsq = if layout.quantized {
                 let full = layout.decode_tail(sem)?;
-                semantic_distance_sq(&qv, &full, &dim_range)
+                semantic_distance_sq_with_scratch(&qv, &full, &dim_range, &mut cv_scratch)
             } else {
-                semantic_distance_sq(&qv, sem, &dim_range)
+                semantic_distance_sq_with_scratch(&qv, sem, &dim_range, &mut cv_scratch)
             };
             best.push((e.key.clone(), dsq));
             Ok(())
@@ -2094,14 +2402,9 @@ fn partial_nearest_semantic(
             let qvals = decode_user_dims(query_coords, sem_dims);
             let span = bounds.1 - bounds.0;
 
-            // Multi-probe expanding windows. A space-filling curve has
-            // seams: one spatial neighborhood can map to several curve
-            // segments. Probing the query point AND small ± offsets along
-            // each addressed axis lands a window in each nearby segment;
-            // exact distances then verify every candidate. Widen until we
-            // hold k candidates with margin or the probes cover the file.
+            // Multi-probe expanding windows in pure Q64.64.
             let mut half = (2 * k).max(16);
-            let mut delta = FixedPoint::from_f64(span / 256.0);
+            let mut delta = span / FixedPoint::from_int(256);
             let mut seen: HashSet<usize> = HashSet::new();
             loop {
                 best.clear();
@@ -2366,6 +2669,13 @@ impl HoronCore {
     }
 
     fn compact_inner(&self) -> HoronResult<()> {
+        self.compact_inner_filtered(None)
+    }
+
+    fn compact_inner_filtered(
+        &self,
+        purge_filter: Option<&dyn Fn(&str) -> bool>,
+    ) -> HoronResult<()> {
         let layout = self.sem_layout();
         // In-memory entries always carry full-width tails; `layout` decides
         // the on-disk encoding at serialization time.
@@ -2406,7 +2716,11 @@ impl HoronCore {
                 Err(horon_engine::store::StoreError::NotFound(_)) => continue,
                 Err(e) => return Err(e.into()),
             };
-            let meta = self.store.get_meta(key)?;
+            let meta = match self.store.get_meta(key) {
+                Ok(m) => m,
+                Err(horon_engine::store::StoreError::NotFound(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
             // Deterministic snapshot bytes — the claim behind
             // WAL-as-replication is that the same logical state produces
             // byte-identical files on any machine. Two leaks are closed here:
@@ -2485,7 +2799,12 @@ impl HoronCore {
         try_lock_exclusive(&tmp_file, &tmp_path)?;
 
         let mut header = self.header.clone();
-        header.node_count = entries.len() as u32;
+        header.node_count = u32::try_from(entries.len()).map_err(|_| {
+            HoronError::InvalidOperation(format!(
+                "snapshot node count {} exceeds u32 maximum",
+                entries.len()
+            ))
+        })?;
         // Compaction rewrites the whole file, so upgrade to the current
         // format version — v4 for quantized files, v3 for meaning-addressed,
         // else v2.
@@ -2503,15 +2822,10 @@ impl HoronCore {
                 bounds,
             ))?;
         }
-        let snap_raw_len: usize = {
-            // Needed to rebuild the partial view after the rename.
-            let mut probe = Vec::new();
-            for e in &entries {
-                e.write_to(&mut probe, &layout)?;
-            }
-            probe.len()
-        };
-        snapshot::write_snapshot(&mut tmp_file, &entries, compressed, true, &layout)?;
+        // Single-pass snapshot serialization: returns the raw entry byte length
+        // directly so partial mode does not need a duplicate throwaway pass.
+        let snap_raw_len =
+            snapshot::write_snapshot_with_raw_len(&mut tmp_file, &entries, compressed, true, &layout)?;
 
         // Step 4: Acquire WAL lock for file swap
         let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
@@ -2584,7 +2898,10 @@ impl HoronCore {
                         }
                     }
                 }
-                if !archived.is_empty() {
+                if let Some(pred) = purge_filter {
+                    archived.retain(|e| e.key.is_empty() || !pred(&e.key));
+                }
+                if !archived.is_empty() || (purge_filter.is_some() && old_base_seq == 1) {
                     let n = crate::history::next_segment_number(&self.path);
                     crate::history::write_segment(
                         &self.path,
@@ -2598,19 +2915,21 @@ impl HoronCore {
             }
         }
 
+        if let Some(pred) = purge_filter {
+            concurrent_entries.retain(|e| e.key.is_empty() || !pred(&e.key));
+        }
+
         // Write WAL header + concurrent entries to tempfile
         wal::write_wal_header(&mut tmp_file, concurrent_entries.len() as u32, fence_seq)?;
         let new_wal_data_offset = tmp_file.stream_position()?;
         if wal.wal_compressed && !concurrent_entries.is_empty() {
             let algo = wal.compression_algo;
-            let serialized: Vec<Vec<u8>> = concurrent_entries
-                .iter()
-                .map(|e| {
-                    let mut buf = Vec::new();
-                    e.write_to(&mut buf, &layout).unwrap();
-                    buf
-                })
-                .collect();
+            let mut serialized: Vec<Vec<u8>> = Vec::with_capacity(concurrent_entries.len());
+            for e in &concurrent_entries {
+                let mut buf = Vec::new();
+                e.write_to(&mut buf, &layout)?;
+                serialized.push(buf);
+            }
             for chunk in serialized.chunks(WAL_BLOCK_SIZE) {
                 let mut block_bytes = Vec::new();
                 for entry_bytes in chunk {
@@ -2632,21 +2951,21 @@ impl HoronCore {
         let mut new_file = tmp_file;
         new_file.seek(SeekFrom::End(0))?;
 
-        // Build the new partial view over the tempfile BEFORE the rename, so a
-        // failure here aborts without having swapped the on-disk file. The
-        // mmap holds the inode, which the rename keeps (rename preserves the
-        // inode), so it stays valid across the rename. Doing this after the
-        // rename would leave the on-disk file replaced while the in-memory WAL
-        // handle still pointed at the old, now-unlinked inode — subsequent
-        // writes would vanish on reopen (post-rename atomicity, hardening audit).
+        // Build the new partial view over ONLY the immutable snapshot prefix
+        // `[0, raw_start + snap_raw_len)` BEFORE the rename, so a failure here
+        // aborts without having swapped the on-disk file and the mmap never
+        // covers the mutable WAL section.
         let new_view = if self.partial.is_some() {
-            let mmap = unsafe { memmap2::Mmap::map(&new_file)? };
             let sem_dims = self.header.semantic_dims as usize;
             let raw_start = HEADER_SIZE
                 + self.ma_bounds.map_or(0, |_| {
                     (sem_dims - DIM_USER_DEFINED_START) * 16
                 })
                 + SNAP_HEADER_SIZE;
+            let snap_end = raw_start.checked_add(snap_raw_len).ok_or_else(|| {
+                HoronError::InvalidFormat("snapshot end offset overflow".into())
+            })?;
+            let mmap = map_snapshot_prefix(&new_file, snap_end)?;
             let hilbert_fn;
             let hilbert_of: Option<&dyn Fn(&[u8]) -> u128> = match self.ma_bounds {
                 Some(b) => {
@@ -2695,15 +3014,10 @@ impl HoronCore {
                 *p.view.write().unwrap_or_else(|e| e.into_inner()) = view;
             }
             // Drop only tombstones for keys the new snapshot no longer
-            // contains. Clearing ALL of them resurrected keys deleted while
-            // this compaction ran: their DELETE was re-appended to the new
-            // WAL, but the merged snapshot still held the entry, so the live
-            // handle served deleted data (hardening audit). Lock order (tombstones
-            // write, then view read) is nested only here; all other sites
-            // take these locks one at a time.
+            // contains. Lock order matches every other site: view -> tombstones.
             {
-                let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
                 let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
                 tombs.retain(|k| view.by_key.contains_key(k));
             }
         }
@@ -2818,13 +3132,16 @@ impl HoronCore {
     /// placement is deterministic for a fixed call sequence within a session.
     /// Returns whether this call performed the upgrade.
     pub fn embed(&self, key: &str) -> HoronResult<bool> {
-        self.check_read(key)?;
+        let key = normalize_key(key);
+        self.check_read(&key)?;
         if let Some(p) = &self.partial {
             let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-            ensure_ancestors(&self.store, &view, key);
-            promote_from_view(&self.store, &view, key)?;
+            let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
+            if promote_from_view(&self.store, &view, &tombs, &key)? {
+                ensure_ancestors(&self.store, &view, &key);
+            }
         }
-        Ok(self.store.embed_existing(key)?)
+        Ok(self.store.embed_existing(&key)?)
     }
 
     /// Embed the prefix node and every key under it (convenience) —
@@ -2891,6 +3208,75 @@ fn fsync_dir(path: &Path) -> HoronResult<()> {
     Ok(())
 }
 
+/// Open `path` and acquire an exclusive advisory lock (`flock`), optionally
+/// waiting up to `timeout` for another writer to release it.
+///
+/// On Unix, verifies after acquiring the lock that the locked file descriptor
+/// still refers to the same `(dev, ino)` currently linked at `path`. If a
+/// concurrent writer atomically replaced `path` via compaction (`rename`) while
+/// we waited, we drop the stale descriptor and reopen `path` so two processes
+/// can never split-brain across old and new inodes.
+fn open_and_lock_exclusive(
+    path: &Path,
+    create: bool,
+    timeout: Option<Duration>,
+) -> HoronResult<File> {
+    let deadline = timeout.map(|d| Instant::now() + d);
+    let mut backoff = Duration::from_millis(2);
+    loop {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .open(path)?;
+
+        match try_lock_exclusive(&file, path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let fd_meta = file.metadata()?;
+                    match fs::metadata(path) {
+                        Ok(path_meta)
+                            if fd_meta.dev() == path_meta.dev()
+                                && fd_meta.ino() == path_meta.ino() =>
+                        {
+                            return Ok(file);
+                        }
+                        _ => {
+                            // The path was atomically replaced (e.g. by a
+                            // compaction rename) while we waited for the lock.
+                            // Drop the stale fd and re-open the live inode.
+                            drop(file);
+                            if let Some(dl) = deadline {
+                                if Instant::now() >= dl {
+                                    return Err(HoronError::Locked(path.display().to_string()));
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                return Ok(file);
+            }
+            Err(HoronError::Locked(_)) => {
+                drop(file);
+                match deadline {
+                    Some(dl) if Instant::now() < dl => {
+                        let remaining = dl.saturating_duration_since(Instant::now());
+                        std::thread::sleep(backoff.min(remaining));
+                        backoff = (backoff * 2).min(Duration::from_millis(15));
+                    }
+                    _ => return Err(HoronError::Locked(path.display().to_string())),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Take a non-blocking exclusive advisory lock (flock) on the file, so two
 /// processes cannot open the same .htt read-write and corrupt each other.
 /// The lock lives as long as the file descriptor. No-op on non-unix
@@ -2934,15 +3320,10 @@ fn cleanup_orphan_tmp(path: &Path) {
 /// dimensions (dims `DIM_USER_DEFINED_START..`, capped at 8 axes — the
 /// mapper's practical resolution/index-width sweet spot).
 ///
-/// Coordinates are normalized per-snapshot (min/max over this entry set).
-/// That is deliberately NOT a stable global address — Phase 1 only *orders*
-/// entries within a snapshot, so relative position is all that matters and
-/// per-snapshot bounds are deterministic for a given node set. Entries
-/// without user dims (or files with none configured) all rank 0 and fall
-/// back to the key tiebreaker.
-///
-/// f64 is safe here: only IEEE-basic ops (sub/div/mul/round), which are
-/// bit-deterministic across conforming platforms — no transcendentals.
+/// Coordinates are normalized per-snapshot (min/max over this entry set) in
+/// pure Q64.64 fixed point — no floats anywhere in the ordering path.
+/// Entries without user dims (or files with none configured) all rank 0 and
+/// fall back to the key tiebreaker.
 fn hilbert_snapshot_ranks(entries: &[NodeEntry], semantic_dims: usize) -> Vec<u128> {
     const MAX_HILBERT_DIMS: usize = 8;
     const HILBERT_BITS: u32 = 12;
@@ -2968,7 +3349,7 @@ fn hilbert_snapshot_ranks(entries: &[NodeEntry], semantic_dims: usize) -> Vec<u1
                         coords[start..end].try_into().unwrap(),
                     ))
                 } else {
-                    FixedPoint::from_int(0)
+                    FixedPoint::ZERO
                 }
             })
             .collect()
@@ -2976,9 +3357,8 @@ fn hilbert_snapshot_ranks(entries: &[NodeEntry], semantic_dims: usize) -> Vec<u1
     let decoded: Vec<Vec<FixedPoint>> =
         entries.iter().map(|e| decode(&e.semantic_coords)).collect();
 
-    let one = FixedPoint::from_int(1);
-    let half = one / FixedPoint::from_int(2);
-    let epsilon = FixedPoint::from_f64(1e-12);
+    let half = FixedPoint::from_raw(1i128 << 63);
+    let epsilon = hilbert_epsilon();
 
     let mut mins = vec![FixedPoint::from_raw(i128::MAX); user_dims];
     let mut maxs = vec![FixedPoint::from_raw(i128::MIN); user_dims];
@@ -3007,7 +3387,7 @@ fn hilbert_snapshot_ranks(entries: &[NodeEntry], semantic_dims: usize) -> Vec<u1
                     }
                 })
                 .collect();
-            mapper.coords_to_index_fixed(&norm).value()
+            mapper.coords_to_index(&norm).value()
         })
         .collect()
 }
@@ -3100,14 +3480,46 @@ fn scan_wal_raw<F>(
     layout: &SemLayout,
     wal_base_seq: u32,
     wal_entry_count: u32,
-    mut apply: F,
+    apply: F,
 ) -> HoronResult<(u32, u32, u64)>
 where
     F: FnMut(&WalEntry) -> HoronResult<()>,
 {
-    let mut next_seq = wal_base_seq;
+    let (next_seq, valid, valid_end, _) = scan_wal_from(
+        file,
+        wal_compressed,
+        algo,
+        layout,
+        wal_base_seq,
+        None,
+        Some(wal_entry_count),
+        apply,
+    )?;
+    Ok((next_seq, valid, valid_end))
+}
+
+/// Core WAL scanner supporting both full-log scans (`initial_expected_seq = None`)
+/// and incremental resume from a previously validated byte offset
+/// (`initial_expected_seq = Some(next_seq)`). Returns
+/// `(next_seq, valid_count, valid_end_offset, seq_mismatch_on_first)`.
+#[allow(clippy::too_many_arguments)]
+fn scan_wal_from<F>(
+    file: &mut File,
+    wal_compressed: bool,
+    algo: u8,
+    layout: &SemLayout,
+    fallback_next_seq: u32,
+    initial_expected_seq: Option<u32>,
+    advisory_count: Option<u32>,
+    mut apply: F,
+) -> HoronResult<(u32, u32, u64, bool)>
+where
+    F: FnMut(&WalEntry) -> HoronResult<()>,
+{
+    let mut next_seq = fallback_next_seq;
     let mut valid: u32 = 0;
-    let mut expected_seq: Option<u32> = None;
+    let mut expected_seq = initial_expected_seq;
+    let mut seq_mismatch_on_first = false;
     // Byte offset (from file start) where the valid WAL region ends. Callers
     // recovering a file truncate to this so appends land after the last valid
     // entry instead of after a torn tail the next scan would stop at.
@@ -3117,10 +3529,14 @@ where
                   expected_seq: &mut Option<u32>,
                   next_seq: &mut u32,
                   valid: &mut u32,
+                  seq_mismatch_on_first: &mut bool,
                   apply: &mut F|
      -> HoronResult<bool> {
         if let Some(exp) = *expected_seq {
             if entry.seq != exp {
+                if *valid == 0 {
+                    *seq_mismatch_on_first = true;
+                }
                 log::warn!(
                     "WAL scan stopped: sequence break (expected {}, found {})",
                     exp, entry.seq
@@ -3164,6 +3580,9 @@ where
                     };
                     if let Some(exp) = expected_seq {
                         if first != exp {
+                            if valid == 0 {
+                                seq_mismatch_on_first = true;
+                            }
                             log::warn!(
                                 "WAL scan stopped: sequence break at block boundary (expected {}, found {})",
                                 exp, first
@@ -3177,7 +3596,14 @@ where
                     }
                     for entry in entries {
                         // Cannot fail the seq check (pre-validated above).
-                        accept(entry, &mut expected_seq, &mut next_seq, &mut valid, &mut apply)?;
+                        accept(
+                            entry,
+                            &mut expected_seq,
+                            &mut next_seq,
+                            &mut valid,
+                            &mut seq_mismatch_on_first,
+                            &mut apply,
+                        )?;
                     }
                     valid_end = file.stream_position()?;
                 }
@@ -3192,7 +3618,14 @@ where
         loop {
             match WalEntry::read_from(file, layout) {
                 Ok(Some(entry)) => {
-                    if !accept(entry, &mut expected_seq, &mut next_seq, &mut valid, &mut apply)? {
+                    if !accept(
+                        entry,
+                        &mut expected_seq,
+                        &mut next_seq,
+                        &mut valid,
+                        &mut seq_mismatch_on_first,
+                        &mut apply,
+                    )? {
                         break;
                     }
                     valid_end = file.stream_position()?;
@@ -3206,13 +3639,15 @@ where
         }
     }
 
-    if valid != wal_entry_count {
-        log::warn!(
-            "WAL header count {} differs from scan result {} — header is advisory, scan wins",
-            wal_entry_count, valid
-        );
+    if let Some(wal_entry_count) = advisory_count {
+        if valid != wal_entry_count {
+            log::warn!(
+                "WAL header count {} differs from scan result {} — header is advisory, scan wins",
+                wal_entry_count, valid
+            );
+        }
     }
-    Ok((next_seq, valid, valid_end))
+    Ok((next_seq, valid, valid_end, seq_mismatch_on_first))
 }
 
 
@@ -3228,8 +3663,8 @@ fn partial_get(store: &Store, p: &PartialState, key: &str) -> HoronResult<Vec<u8
     if store.exists(key) {
         return Ok(store.get(key)?);
     }
+    let view = p.view.read().unwrap_or_else(|e| e.into_inner());
     if !p.tombstones.read().unwrap_or_else(|e| e.into_inner()).contains(key) {
-        let view = p.view.read().unwrap_or_else(|e| e.into_inner());
         if let Some(&idx) = view.by_key.get(key) {
             return Ok(view.decode(idx)?.data);
         }
@@ -3243,22 +3678,19 @@ fn partial_exists(store: &Store, p: &PartialState, key: &str) -> bool {
     if store.exists(key) {
         return true;
     }
+    let view = p.view.read().unwrap_or_else(|e| e.into_inner());
     if p.tombstones.read().unwrap_or_else(|e| e.into_inner()).contains(key) {
         return false;
     }
-    p.view
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .by_key
-        .contains_key(key)
+    view.by_key.contains_key(key)
 }
 
 fn partial_get_semantic(store: &Store, p: &PartialState, key: &str) -> HoronResult<Vec<u8>> {
     if store.exists(key) {
         return Ok(store.get_semantic(key)?);
     }
+    let view = p.view.read().unwrap_or_else(|e| e.into_inner());
     if !p.tombstones.read().unwrap_or_else(|e| e.into_inner()).contains(key) {
-        let view = p.view.read().unwrap_or_else(|e| e.into_inner());
         if let Some(&idx) = view.by_key.get(key) {
             let sem = view.semantic_of(idx)?; // on-disk encoding
             let layout = view.layout();
@@ -3318,12 +3750,24 @@ fn partial_list(store: &Store, p: &PartialState, prefix: &str) -> HoronResult<Ve
     Ok(out.into_iter().collect())
 }
 
-/// Copy a snapshot-resident entry into the overlay Store (partial mode).
+/// Copy a live snapshot-resident entry into the overlay Store (partial mode).
 /// A node must be fully in the Store before per-field mutations (set_meta,
 /// set_semantic, updates) so reads see a complete merged view.
-fn promote_from_view(store: &Store, view: &SnapView, key: &str) -> HoronResult<bool> {
+///
+/// Tombstoned keys are NEVER promoted — calling `set_meta`/`set_semantic`/
+/// `clear_semantic`/`embed` on a deleted snapshot key must fail with NotFound
+/// rather than resurrecting it from the mmap.
+fn promote_from_view(
+    store: &Store,
+    view: &SnapView,
+    tombstones: &HashSet<String>,
+    key: &str,
+) -> HoronResult<bool> {
     if store.exists(key) {
         return Ok(true);
+    }
+    if tombstones.contains(key) {
+        return Ok(false);
     }
     let Some(&idx) = view.by_key.get(key) else {
         return Ok(false);
@@ -3378,7 +3822,7 @@ fn apply_wal_partial(
         }
         WalPayload::Update { data, metadata } => {
             // Promote first so snapshot metadata/semantics survive the update.
-            let _ = promote_from_view(store, view, &entry.key);
+            let _ = promote_from_view(store, view, tombstones, &entry.key);
             ensure_ancestors(store, view, &entry.key);
             Store::put_data_only(store, &entry.key, data).map_err(HoronError::from)?;
             for (mk, mv) in metadata {
@@ -3393,15 +3837,20 @@ fn apply_wal_partial(
             tombstones.insert(entry.key.clone());
         }
         WalPayload::SetMeta { meta_key, meta_value } => {
-            if promote_from_view(store, view, &entry.key)? {
+            if promote_from_view(store, view, tombstones, &entry.key)? {
                 let _ = store.set_meta(&entry.key, meta_key, meta_value);
             } else {
                 log::warn!("WAL SetMeta for unknown key '{}' — skipped", entry.key);
             }
         }
         WalPayload::SetSemantic { coords } => {
-            if promote_from_view(store, view, &entry.key)? {
-                let _ = store.set_semantic(&entry.key, coords.clone());
+            if promote_from_view(store, view, tombstones, &entry.key)? {
+                if coords.iter().all(|&b| b == 0) {
+                    // Parity with full-mode replay_entry: all-zero tail is "not set".
+                    let _ = store.set_semantic(&entry.key, Vec::new());
+                } else {
+                    let _ = store.set_semantic(&entry.key, coords.clone());
+                }
             } else {
                 log::warn!("WAL SetSemantic for unknown key '{}' — skipped", entry.key);
             }
@@ -3443,6 +3892,9 @@ fn replay_entry(store: &Store, entry: &WalEntry, lazy_geometry: bool) -> HoronRe
                 if mk != "_child_index" {
                     let _ = store.set_meta(&entry.key, mk, mv);
                 }
+            }
+            if !node.semantic_coords.is_empty() && node.semantic_coords.iter().any(|&b| b != 0) {
+                let _ = store.set_semantic(&entry.key, node.semantic_coords.clone());
             }
         }
         WalPayload::Update { data, metadata } => {
@@ -3643,6 +4095,22 @@ pub enum RefreshOutcome {
     Reloaded,
 }
 
+/// Platform file identity (`(dev, ino)` on Unix) used by [`HoronReader::refresh`]
+/// to detect atomic compaction renames in O(1) — including exact-sequence
+/// compactions where `wal_base_seq == reader.next_seq`.
+fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
 /// A read-only, lock-free view of a `.htt` file.
 ///
 /// [`Horon`] takes an exclusive advisory lock on every open, so only one
@@ -3684,12 +4152,26 @@ pub struct HoronReader {
     layout: SemLayout,
     /// Sequence the next unseen WAL entry would carry.
     next_seq: u32,
+    /// Whether at least one real WAL entry has been applied on this inode
+    /// (when true, `next_seq` is entry-derived rather than header-derived).
+    seen_any_wal_entry: bool,
+    /// Byte offset immediately after the last valid WAL entry/block applied.
+    /// `refresh()` resumes reading from here when the file has not compacted
+    /// (O(new WAL bytes) instead of re-scanning the full log).
+    wal_valid_end: u64,
+    /// Snapshot fingerprint `(wal_base_seq, snap_byte_len, snap_node_count)`
+    /// for cross-platform compaction detection.
+    snap_fingerprint: (u32, u32, u32),
+    /// Unix `(dev, ino)` of the loaded file for O(1) rename/compaction detection.
+    file_id: Option<(u64, u64)>,
+    /// True when opened via [`Self::open_lazy`] (skips Sarkar geometry rebuild).
+    lazy_geometry: bool,
     /// Present in [`ReaderMode::Partial`]: the mmap snapshot view plus the
     /// WAL overlay/tombstones, resolved through the same `partial_*`
     /// functions the writer uses.
     partial: Option<PartialState>,
     /// v3 global normalization bounds (partial mode, meaning-addressed files).
-    ma_bounds: Option<(f64, f64)>,
+    ma_bounds: Option<(FixedPoint, FixedPoint)>,
 }
 
 /// How a [`HoronReader`] materializes the file.
@@ -3720,14 +4202,19 @@ impl HoronReader {
         Self::open_with_mode(path, ReaderMode::Partial)
     }
 
+    /// Open read-only without taking a lock and without building hyperbolic
+    /// geometry (instant open on large or compressed files; key/metadata/
+    /// semantic queries work normally, structural spatial queries are
+    /// unavailable).
+    pub fn open_lazy<P: AsRef<Path>>(path: P) -> HoronResult<Self> {
+        Self::load(path.as_ref().to_path_buf(), true)
+    }
+
     /// Open read-only in the given mode, without taking a lock.
     pub fn open_with_mode<P: AsRef<Path>>(path: P, mode: ReaderMode) -> HoronResult<Self> {
         let path = path.as_ref().to_path_buf();
         match mode {
-            ReaderMode::Full => {
-                let (store, header, layout, next_seq) = Self::load(&path)?;
-                Ok(Self { store, path, header, layout, next_seq, partial: None, ma_bounds: None })
-            }
+            ReaderMode::Full => Self::load(path, false),
             ReaderMode::Partial => Self::load_partial(path),
         }
     }
@@ -3738,6 +4225,9 @@ impl HoronReader {
     fn load_partial(path: PathBuf) -> HoronResult<Self> {
         use std::io::Read;
         let mut file = File::open(&path)?;
+        let file_meta = file.metadata()?;
+        let file_id = file_identity(&file_meta);
+        let file_len = file_meta.len() as usize;
 
         let mut header_bytes = [0u8; HEADER_SIZE];
         file.read_exact(&mut header_bytes)?;
@@ -3767,7 +4257,8 @@ impl HoronReader {
         let snapshot_has_crc = header.version >= 2;
         let mut b4 = [0u8; 4];
         file.read_exact(&mut b4)?;
-        let snap_byte_len = u32::from_le_bytes(b4) as usize;
+        let snap_byte_len_u32 = u32::from_le_bytes(b4);
+        let snap_byte_len = snap_byte_len_u32 as usize;
         if snap_byte_len > MAX_SNAPSHOT_BYTES {
             return Err(HoronError::InvalidFormat(format!(
                 "snapshot byte length {} exceeds maximum {}",
@@ -3775,7 +4266,8 @@ impl HoronReader {
             )));
         }
         file.read_exact(&mut b4)?;
-        let node_count = u32::from_le_bytes(b4) as usize;
+        let node_count_u32 = u32::from_le_bytes(b4);
+        let node_count = node_count_u32 as usize;
         if node_count > snap_byte_len / 8 + 1 {
             return Err(HoronError::InvalidFormat(format!(
                 "snapshot node count {} impossible for {} section bytes",
@@ -3783,7 +4275,15 @@ impl HoronReader {
             )));
         }
         let raw_start = file.stream_position()? as usize;
-        file.seek(SeekFrom::Start((raw_start + snap_byte_len) as u64))?;
+        let snap_end = raw_start.checked_add(snap_byte_len).ok_or_else(|| {
+            HoronError::InvalidFormat("snapshot end offset overflow".into())
+        })?;
+        if snap_end > file_len {
+            return Err(HoronError::InvalidFormat(
+                "snapshot region exceeds file length".into(),
+            ));
+        }
+        file.seek(SeekFrom::Start(snap_end as u64))?;
         let stored_crc = if snapshot_has_crc {
             file.read_exact(&mut b4)?;
             Some(u32::from_le_bytes(b4))
@@ -3792,9 +4292,10 @@ impl HoronReader {
         };
         let (wal_entry_count, wal_base_seq) = wal::read_wal_header(&mut file)?;
 
-        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        // Map strictly the immutable snapshot prefix `[0, snap_end)`.
+        let mmap = map_snapshot_prefix(&file, snap_end)?;
         if let Some(stored) = stored_crc {
-            let region = mmap.get(raw_start..raw_start + snap_byte_len).ok_or_else(|| {
+            let region = mmap.get(raw_start..snap_end).ok_or_else(|| {
                 HoronError::InvalidFormat("snapshot region exceeds file length".into())
             })?;
             let computed = crc32fast::hash(region);
@@ -3835,7 +4336,7 @@ impl HoronReader {
             StoreConfig::new().tau(g_math::fixed_point::Q64_64::from_raw(header.tau_raw)),
         );
         let mut tombstones = HashSet::new();
-        let (next_seq, _valid, _end) = scan_wal(
+        let (next_seq, valid, wal_valid_end) = scan_wal(
             &mut file,
             &header,
             &layout,
@@ -3849,12 +4350,26 @@ impl HoronReader {
             tombstones: RwLock::new(tombstones),
             scanned: AtomicUsize::new(0),
         });
-        Ok(Self { store, path, header, layout, next_seq, partial, ma_bounds })
+        Ok(Self {
+            store,
+            path,
+            header,
+            layout,
+            next_seq,
+            seen_any_wal_entry: valid > 0,
+            wal_valid_end,
+            snap_fingerprint: (wal_base_seq, snap_byte_len_u32, node_count_u32),
+            file_id,
+            lazy_geometry: true,
+            partial,
+            ma_bounds,
+        })
     }
 
     /// Read the whole file into a fresh `Store`. No lock, no truncation.
-    fn load(path: &Path) -> HoronResult<(Store, GeoHeader, SemLayout, u32)> {
-        let mut file = File::open(path)?;
+    fn load(path: PathBuf, lazy_geometry: bool) -> HoronResult<Self> {
+        let mut file = File::open(&path)?;
+        let file_id = file_identity(&file.metadata()?);
 
         let mut header_bytes = [0u8; HEADER_SIZE];
         std::io::Read::read_exact(&mut file, &mut header_bytes)?;
@@ -3874,9 +4389,18 @@ impl HoronReader {
             file.seek(SeekFrom::Current(bounds_len as i64))?;
         }
 
+        // Capture snapshot header fields for compaction fingerprinting.
+        let snap_header_pos = file.stream_position()?;
+        let mut b4 = [0u8; 4];
+        std::io::Read::read_exact(&mut file, &mut b4)?;
+        let snap_byte_len_u32 = u32::from_le_bytes(b4);
+        std::io::Read::read_exact(&mut file, &mut b4)?;
+        let node_count_u32 = u32::from_le_bytes(b4);
+        file.seek(SeekFrom::Start(snap_header_pos))?;
+
         let mut snap_entries =
             snapshot::read_snapshot(&mut file, compressed, &layout, snapshot_has_crc)?;
-        if meaning_addressed {
+        if meaning_addressed && !lazy_geometry {
             // Hilbert order on disk; Sarkar replay needs parents first.
             snap_entries.sort_by(|a, b| {
                 let da = a.key.matches('/').count();
@@ -3890,119 +4414,166 @@ impl HoronReader {
         let store = Store::with_config(
             StoreConfig::new().tau(g_math::fixed_point::Q64_64::from_raw(header.tau_raw)),
         );
-        load_snapshot_into_store(&store, &snap_entries, false)?;
+        load_snapshot_into_store(&store, &snap_entries, lazy_geometry)?;
 
-        let (next_seq, _valid, _end) = scan_wal(
+        let (next_seq, valid, wal_valid_end) = scan_wal(
             &mut file,
             &header,
             &layout,
             wal_base_seq,
             wal_entry_count,
-            |entry| replay_entry(&store, entry, false),
+            |entry| replay_entry(&store, entry, lazy_geometry),
         )?;
 
-        Ok((store, header, layout, next_seq))
+        Ok(Self {
+            store,
+            path,
+            header,
+            layout,
+            next_seq,
+            seen_any_wal_entry: valid > 0,
+            wal_valid_end,
+            snap_fingerprint: (wal_base_seq, snap_byte_len_u32, node_count_u32),
+            file_id,
+            lazy_geometry,
+            partial: None,
+            ma_bounds: None,
+        })
+    }
+
+    fn reload_self(&mut self) -> HoronResult<RefreshOutcome> {
+        let rebuilt = if self.partial.is_some() {
+            Self::load_partial(self.path.clone())?
+        } else {
+            Self::load(self.path.clone(), self.lazy_geometry)?
+        };
+        *self = rebuilt;
+        Ok(RefreshOutcome::Reloaded)
     }
 
     /// Pick up committed writes since the last load.
     ///
-    /// Applies new WAL entries incrementally. If the writer compacted past
-    /// this reader's position — folding entries it never saw into the
-    /// snapshot — the view is rebuilt instead, reported as
-    /// [`RefreshOutcome::Reloaded`].
+    /// Resumes directly from the last validated WAL byte offset (`O(new bytes)`
+    /// rather than re-scanning the entire log from the beginning). When the
+    /// file has been compacted (detected via inode change on Unix — even when
+    /// `wal_base_seq == self.next_seq` — or via snapshot/WAL header changes on
+    /// non-Unix), rebuilds the view in the same mode and reports
+    /// [`RefreshOutcome::Reloaded`], releasing any pinned pre-compaction inode.
     pub fn refresh(&mut self) -> HoronResult<RefreshOutcome> {
         let mut file = File::open(&self.path)?;
+        let meta = file.metadata()?;
+        let cur_file_id = file_identity(&meta);
+        let file_len = meta.len();
 
-        let mut header_bytes = [0u8; HEADER_SIZE];
-        std::io::Read::read_exact(&mut file, &mut header_bytes)?;
-        let header = GeoHeader::from_bytes(&header_bytes)?;
-        let compressed = header.compression_enabled();
-        let meaning_addressed = header.flags & FLAG_MEANING_ADDRESSED != 0;
-
-        if meaning_addressed {
-            let bounds_len = (header.semantic_dims as usize)
-                .saturating_sub(DIM_USER_DEFINED_START)
-                * 16;
-            file.seek(SeekFrom::Current(bounds_len as i64))?;
+        // Fast path (Unix): same inode and exact same length → nothing new.
+        if self.file_id.is_some() && cur_file_id == self.file_id && file_len == self.wal_valid_end {
+            return Ok(RefreshOutcome::UpToDate);
         }
 
-        // Skip the snapshot body without decoding it — only the WAL header
-        // beyond it is needed to decide incremental-vs-reload. Same traversal
-        // HoronHistory uses.
-        let mut buf4 = [0u8; 4];
-        std::io::Read::read_exact(&mut file, &mut buf4)?;
-        let snap_byte_len = u32::from_le_bytes(buf4) as u64;
-        std::io::Read::read_exact(&mut file, &mut buf4)?;
-        let node_count = u32::from_le_bytes(buf4);
-        if node_count > 0 && compressed {
+        // Compaction (new inode on Unix) or file shrank (torn-tail truncation /
+        // external replacement) → full reload in the same mode.
+        if (self.file_id.is_some() && cur_file_id != self.file_id) || file_len < self.wal_valid_end {
+            return self.reload_self();
+        }
+
+        // On non-Unix (where `file_id` is None), verify snapshot/WAL header
+        // fingerprint before trusting `wal_valid_end`.
+        if self.file_id.is_none() {
+            let mut header_bytes = [0u8; HEADER_SIZE];
+            std::io::Read::read_exact(&mut file, &mut header_bytes)?;
+            let header = GeoHeader::from_bytes(&header_bytes)?;
+            let compressed = header.compression_enabled();
+            let meaning_addressed = header.flags & FLAG_MEANING_ADDRESSED != 0;
+
+            if meaning_addressed {
+                let bounds_len = (header.semantic_dims as usize)
+                    .saturating_sub(DIM_USER_DEFINED_START)
+                    * 16;
+                file.seek(SeekFrom::Current(bounds_len as i64))?;
+            }
+
+            let mut buf4 = [0u8; 4];
             std::io::Read::read_exact(&mut file, &mut buf4)?;
-            let comp_len = u32::from_le_bytes(buf4) as u64;
-            file.seek(SeekFrom::Current(comp_len as i64))?;
-        } else {
-            file.seek(SeekFrom::Current(snap_byte_len as i64))?;
-        }
-        if header.version >= 2 {
-            file.seek(SeekFrom::Current(4))?; // snapshot CRC
-        }
-        let (wal_entry_count, wal_base_seq) = wal::read_wal_header(&mut file)?;
-
-        // Entries this reader never saw are now inside the snapshot. The
-        // rebuild keeps the reader's mode: a partial reader also drops its
-        // old mmap here, releasing the pre-compaction inode it was pinning.
-        if wal_base_seq > self.next_seq {
-            let rebuilt = if self.partial.is_some() {
-                Self::load_partial(self.path.clone())?
+            let snap_byte_len = u32::from_le_bytes(buf4);
+            std::io::Read::read_exact(&mut file, &mut buf4)?;
+            let node_count = u32::from_le_bytes(buf4);
+            if node_count > 0 && compressed {
+                std::io::Read::read_exact(&mut file, &mut buf4)?;
+                let comp_len = u32::from_le_bytes(buf4) as u64;
+                file.seek(SeekFrom::Current(comp_len as i64))?;
             } else {
-                let (store, header, layout, next_seq) = Self::load(&self.path)?;
-                Self { store, path: self.path.clone(), header, layout, next_seq, partial: None, ma_bounds: None }
-            };
-            *self = rebuilt;
-            return Ok(RefreshOutcome::Reloaded);
+                file.seek(SeekFrom::Current(snap_byte_len as i64))?;
+            }
+            if header.version >= 2 {
+                file.seek(SeekFrom::Current(4))?; // snapshot CRC
+            }
+            let (_wal_entry_count, wal_base_seq) = wal::read_wal_header(&mut file)?;
+            if (wal_base_seq, snap_byte_len, node_count) != self.snap_fingerprint
+                || wal_base_seq > self.next_seq
+            {
+                return self.reload_self();
+            }
+            if file_len == self.wal_valid_end {
+                return Ok(RefreshOutcome::UpToDate);
+            }
         }
 
-        let from = self.next_seq;
+        // Incremental catch-up: seek straight to the byte after the last valid
+        // WAL entry/block we already applied.
+        file.seek(SeekFrom::Start(self.wal_valid_end))?;
+
+        let initial_expected = if self.seen_any_wal_entry {
+            Some(self.next_seq)
+        } else {
+            None
+        };
         let mut applied = 0usize;
-        let next_seq = if let Some(p) = &self.partial {
-            // Same-snapshot catch-up: apply new entries to the overlay and
-            // tombstones through the writer's own replay function; the mmap
-            // view is untouched (the snapshot has not changed).
+        let (next_seq, new_valid_end, seq_mismatch) = if let Some(p) = &self.partial {
             let view = p.view.read().unwrap_or_else(|e| e.into_inner());
             let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
-            let (next_seq, _valid, _end) = scan_wal(
+            let (next_seq, _valid, end, mismatch) = scan_wal_from(
                 &mut file,
-                &self.header,
+                self.header.wal_compressed(),
+                self.header.compression_algo(),
                 &self.layout,
-                wal_base_seq,
-                wal_entry_count,
+                self.next_seq,
+                initial_expected,
+                None,
                 |entry| {
-                    if entry.seq >= from {
-                        applied += 1;
-                        apply_wal_partial(&self.store, &view, &mut tombs, entry)
-                    } else {
-                        Ok(())
-                    }
+                    applied += 1;
+                    apply_wal_partial(&self.store, &view, &mut tombs, entry)
                 },
             )?;
-            next_seq
+            (next_seq, end, mismatch)
         } else {
-            let (next_seq, _valid, _end) = scan_wal(
+            let lazy = self.lazy_geometry;
+            let (next_seq, _valid, end, mismatch) = scan_wal_from(
                 &mut file,
-                &self.header,
+                self.header.wal_compressed(),
+                self.header.compression_algo(),
                 &self.layout,
-                wal_base_seq,
-                wal_entry_count,
+                self.next_seq,
+                initial_expected,
+                None,
                 |entry| {
-                    if entry.seq >= from {
-                        applied += 1;
-                        replay_entry(&self.store, entry, false)
-                    } else {
-                        Ok(())
-                    }
+                    applied += 1;
+                    replay_entry(&self.store, entry, lazy)
                 },
             )?;
-            next_seq
+            (next_seq, end, mismatch)
         };
+
+        if seq_mismatch && applied == 0 {
+            // Unexpected sequence at the resumed offset (e.g. non-Unix in-place
+            // file rewrite) — fall back to a clean full reload.
+            return self.reload_self();
+        }
+
         self.next_seq = next_seq;
+        self.wal_valid_end = new_valid_end;
+        if applied > 0 {
+            self.seen_any_wal_entry = true;
+        }
 
         Ok(if applied == 0 {
             RefreshOutcome::UpToDate
@@ -4018,34 +4589,79 @@ impl HoronReader {
 
     /// Retrieve the data stored at `key`.
     pub fn get(&self, key: &str) -> HoronResult<Vec<u8>> {
+        let key = normalize_key(key);
         if let Some(p) = &self.partial {
-            return partial_get(&self.store, p, key);
+            return partial_get(&self.store, p, &key);
         }
-        Ok(self.store.get(key)?)
+        Ok(self.store.get(&key)?)
+    }
+
+    /// Retrieve user metadata for `key`.
+    pub fn get_meta(&self, key: &str) -> HoronResult<HashMap<String, String>> {
+        let key = normalize_key(key);
+        if let Some(p) = &self.partial {
+            if self.store.exists(&key) {
+                return Ok(self.store.get_meta(&key)?);
+            }
+            let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+            if !p.tombstones.read().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+                if let Some(&idx) = view.by_key.get(&key) {
+                    let entry = view.decode(idx)?;
+                    return Ok(entry.metadata.into_iter().collect());
+                }
+            }
+            return Err(HoronError::Store(
+                horon_engine::store::StoreError::NotFound(key),
+            ));
+        }
+        Ok(self.store.get_meta(&key)?)
+    }
+
+    /// Find k nearest nodes to an existing node by semantic dimensional distance.
+    /// The queried node is excluded.
+    pub fn neighbors_semantic(
+        &self,
+        path: &str,
+        k: usize,
+        dim_range: std::ops::Range<usize>,
+    ) -> HoronResult<Vec<(String, FixedPoint)>> {
+        let path = normalize_key(path);
+        if self.partial.is_some() {
+            let coords = self.get_semantic(&path)?;
+            if coords.is_empty() {
+                return Ok(Vec::new());
+            }
+            let results = self.nearest_semantic(&coords, k + 1, dim_range)?;
+            return Ok(results.into_iter().filter(|(key, _)| key != &path).take(k).collect());
+        }
+        Ok(self.store.neighbors_semantic(&path, k, dim_range)?)
     }
 
     /// Whether `key` exists in this view.
     pub fn exists(&self, key: &str) -> bool {
+        let key = normalize_key(key);
         if let Some(p) = &self.partial {
-            return partial_exists(&self.store, p, key);
+            return partial_exists(&self.store, p, &key);
         }
-        self.store.exists(key)
+        self.store.exists(&key)
     }
 
     /// Raw semantic coordinates for `key`, or empty when unset.
     pub fn get_semantic(&self, key: &str) -> HoronResult<Vec<u8>> {
+        let key = normalize_key(key);
         if let Some(p) = &self.partial {
-            return partial_get_semantic(&self.store, p, key);
+            return partial_get_semantic(&self.store, p, &key);
         }
-        Ok(self.store.get_semantic(key)?)
+        Ok(self.store.get_semantic(&key)?)
     }
 
     /// Direct children of `path`.
     pub fn children(&self, path: &str) -> HoronResult<Vec<String>> {
+        let path = normalize_key(path);
         if let Some(p) = &self.partial {
-            return partial_children(&self.store, p, path);
+            return partial_children(&self.store, p, &path);
         }
-        Ok(self.store.children(path)?)
+        Ok(self.store.children(&path)?)
     }
 
     /// Every key under `prefix`, recursively.
@@ -4058,12 +4674,17 @@ impl HoronReader {
 
     /// Nearest node to a structural coordinate.
     ///
-    /// Unavailable in [`ReaderMode::Partial`] (it implies lazy geometry);
-    /// semantic queries are the supported surface there.
+    /// Unavailable in [`ReaderMode::Partial`] or [`Self::open_lazy`] (lazy
+    /// geometry); semantic queries are the supported surface there.
     pub fn nearest(&self, coords: &[FixedPoint]) -> HoronResult<(String, FixedPoint)> {
         if self.partial.is_some() {
             return Err(HoronError::Config(
                 "structural queries are unavailable in partial reader mode (lazy geometry); use ReaderMode::Full or a semantic query".into(),
+            ));
+        }
+        if self.lazy_geometry {
+            return Err(HoronError::Config(
+                "structural queries are unavailable in lazy reader mode; use HoronReader::open or a semantic query".into(),
             ));
         }
         Ok(self.store.nearest(coords)?)
@@ -4071,14 +4692,21 @@ impl HoronReader {
 
     /// k nearest neighbours of an existing node.
     ///
-    /// Unavailable in [`ReaderMode::Partial`] — see [`Self::nearest`].
+    /// Unavailable in [`ReaderMode::Partial`] or [`Self::open_lazy`] — see
+    /// [`Self::nearest`].
     pub fn neighbors(&self, path: &str, k: usize) -> HoronResult<Vec<String>> {
         if self.partial.is_some() {
             return Err(HoronError::Config(
                 "structural queries are unavailable in partial reader mode (lazy geometry); use ReaderMode::Full or a semantic query".into(),
             ));
         }
-        Ok(self.store.neighbors(path, k)?)
+        if self.lazy_geometry {
+            return Err(HoronError::Config(
+                "structural queries are unavailable in lazy reader mode; use HoronReader::open or a semantic query".into(),
+            ));
+        }
+        let path = normalize_key(path);
+        Ok(self.store.neighbors(&path, k)?)
     }
 
     /// The k nearest nodes to `query_coords` over a dimension slice.
@@ -4123,6 +4751,9 @@ impl HoronReader {
 
     /// Whether this view holds no nodes.
     pub fn is_empty(&self) -> bool {
+        if self.partial.is_some() {
+            return self.len() == 0;
+        }
         self.store.is_empty()
     }
 }

@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.17.0 - 2026-12-01
+
+### Breaking / Changed
+
+- **Zero floating-point arithmetic in all compute paths.** Migrated
+  `HoronConfig::semantic_bounds`, `HilbertMapper` normalization, `HoronHistory::delta`,
+  and `htt` CLI diagnostics to pure `g_math::fixed_point::Q64_64` (format v3
+  on-disk bounds remain 100% backward-compatible via boundary canonicalization).
+- **horon-engine 0.10.0 and g_math 0.7.7.** Both golden determinism CRCs
+  (`0x69C5_E988` and `0xAA7E_4AD3`) and all 15/15 `.htt` conformance corpus
+  files regenerate byte-identically — zero disk-format break.
+
+### Added
+
+- **Incremental `HoronReader::refresh()` (F28):** Tracks `wal_valid_end` and
+  Unix `(dev, ino)` so live readers do O(1) up-to-date checks, O(new bytes)
+  WAL catch-up, and exact-seq reload detection across atomic compactions.
+- **Real byte-level erasure (F29):** Added `Horon::purge` and `Horon::purge_prefix`
+  returning `PurgeReport` — removes live keys deepest-first, compacts without
+  archiving purged entries, and crash-safely scrubs every `<file>.hNNNNNN`
+  history sidecar while preserving `HoronHistory::is_complete()`. Verified by
+  uncompressed raw + decompressed sidecar byte-absence tests.
+- **Cross-process write lock handoff & short write sessions (F30):** Added
+  `HoronConfig::lock_timeout` (with Unix `(dev, ino)` verification across
+  concurrent compaction renames), `Horon::close(self)`, and
+  `Horon::with_write_session`.
+- **Integrated Python & JavaScript `.htt` readers (W1, W2, W5):** Moved the
+  reference Python (`readers/python/`, `pyproject.toml`) and JS/TS
+  (`readers/js/`, `package.json`, `htt_reader.d.ts`) readers into `horon/readers/`
+  (excluded from crates.io via `Cargo.toml`'s `include` allowlist), added
+  concurrent compaction live-oracle verification (`readers/live_oracle.sh`), and
+  wired a `readers` job into CI.
+- **Browser `.htt` viewer with WebAssembly geometry (W3):** Added `viewer/`
+  (`index.html`, `viewer.js`, `viewer/wasm/` → `horon_engine.wasm`) combining
+  `readers/js/htt_reader.mjs` with exact Q64.64 WASM Poincaré coordinates,
+  interactive 2D/3D ball with click-to-Möbius-recenter, semantic manifold
+  scatter, and full header/node/GACL/payload inspector.
+
+### Fixed
+
+- **Hardening audit fixes:** Tightened key normalization parity in `partial_reads`
+  mode, prevented tombstoned snapshot keys from resurrecting on partial mutations,
+  fixed `clear_semantic` zero-tail replay in partial mode and `HoronHistory`,
+  enforced reserved `_` metadata key validation, bounded oversized writes before
+  WAL corruption, truncated torn tails cleanly on recovery, checked GACL read
+  access on anchor nodes in neighborhood queries, and fixed `benches/throughput.rs`
+  semantic layout width.
+
 ## 0.16.1 - 2026-11-22
 
 ### Changed

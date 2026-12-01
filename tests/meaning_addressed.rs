@@ -32,9 +32,10 @@ fn plain(partial: bool) -> HoronConfig {
 }
 
 fn ma_config(partial: bool) -> HoronConfig {
+    use g_math::fixed_point::Q64_64 as FixedPoint;
     HoronConfig {
         meaning_addressed: true,
-        semantic_bounds: (0.0, 1000.0),
+        semantic_bounds: (FixedPoint::ZERO, FixedPoint::from_int(1000)),
         // The Hilbert window is opt-in because it is APPROXIMATE (recall@10
         // ~44% on uniform 8-dim data — see examples/dim_slice_recall.rs).
         // These tests exercise that path deliberately; the default is exact.

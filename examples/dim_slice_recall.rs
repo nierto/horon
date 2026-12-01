@@ -34,7 +34,10 @@ fn cfg(partial: bool) -> HoronConfig {
         auto_compact_threshold: 0,
         partial_reads: partial,
         meaning_addressed: std::env::var("V2").is_err(),
-        semantic_bounds: (0.0, 1.0),
+        semantic_bounds: (
+            g_math::fixed_point::Q64_64::ZERO,
+            g_math::fixed_point::Q64_64::from_int(1),
+        ),
         durability: DurabilityMode::Relaxed,
         ..Default::default()
     }

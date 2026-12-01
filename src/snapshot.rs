@@ -33,38 +33,95 @@ impl NodeEntry {
 
         // key_len (u16) + key
         let key_bytes = self.key.as_bytes();
-        w.write_all(&(key_bytes.len() as u16).to_le_bytes())?;
+        let key_len = u16::try_from(key_bytes.len()).map_err(|_| {
+            HoronError::InvalidOperation(format!(
+                "key length {} exceeds u16 maximum",
+                key_bytes.len()
+            ))
+        })?;
+        w.write_all(&key_len.to_le_bytes())?;
         w.write_all(key_bytes)?;
         written += 2 + key_bytes.len();
 
         // data_len (u32) + data
-        w.write_all(&(self.data.len() as u32).to_le_bytes())?;
+        if self.data.len() > MAX_ENTRY_DATA {
+            return Err(HoronError::InvalidOperation(format!(
+                "data length {} exceeds format maximum {}",
+                self.data.len(),
+                MAX_ENTRY_DATA
+            )));
+        }
+        let data_len = u32::try_from(self.data.len()).map_err(|_| {
+            HoronError::InvalidOperation(format!(
+                "data length {} exceeds u32 maximum",
+                self.data.len()
+            ))
+        })?;
+        w.write_all(&data_len.to_le_bytes())?;
         w.write_all(&self.data)?;
         written += 4 + self.data.len();
 
         // meta_count (u16) + metadata pairs
-        w.write_all(&(self.metadata.len() as u16).to_le_bytes())?;
+        let meta_count = u16::try_from(self.metadata.len()).map_err(|_| {
+            HoronError::InvalidOperation(format!(
+                "metadata count {} exceeds u16 maximum",
+                self.metadata.len()
+            ))
+        })?;
+        w.write_all(&meta_count.to_le_bytes())?;
         written += 2;
         for (mk, mv) in &self.metadata {
             let mk_bytes = mk.as_bytes();
             let mv_bytes = mv.as_bytes();
-            w.write_all(&(mk_bytes.len() as u16).to_le_bytes())?;
+            let mk_len = u16::try_from(mk_bytes.len()).map_err(|_| {
+                HoronError::InvalidOperation(format!(
+                    "metadata key length {} exceeds u16 maximum",
+                    mk_bytes.len()
+                ))
+            })?;
+            let mv_len = u16::try_from(mv_bytes.len()).map_err(|_| {
+                HoronError::InvalidOperation(format!(
+                    "metadata value length {} exceeds u16 maximum",
+                    mv_bytes.len()
+                ))
+            })?;
+            w.write_all(&mk_len.to_le_bytes())?;
             w.write_all(mk_bytes)?;
-            w.write_all(&(mv_bytes.len() as u16).to_le_bytes())?;
+            w.write_all(&mv_len.to_le_bytes())?;
             w.write_all(mv_bytes)?;
             written += 2 + mk_bytes.len() + 2 + mv_bytes.len();
         }
 
         // semantic coords (fixed-size tail, length known from the layout)
+        let disk_bytes = layout.disk_bytes();
         if layout.quantized {
-            if layout.disk_bytes() > 0 {
+            if disk_bytes > 0 {
                 let disk = layout.encode_tail(&self.semantic_coords)?;
                 w.write_all(&disk)?;
                 written += disk.len();
             }
+        } else if disk_bytes > 0 {
+            if self.semantic_coords.is_empty() {
+                // Empty vector encodes "not set" — write the fixed-width zero tail
+                // so the reader consumes the exact layout width without desyncing.
+                let zeros = vec![0u8; disk_bytes];
+                w.write_all(&zeros)?;
+                written += disk_bytes;
+            } else if self.semantic_coords.len() == disk_bytes {
+                w.write_all(&self.semantic_coords)?;
+                written += disk_bytes;
+            } else {
+                return Err(HoronError::InvalidOperation(format!(
+                    "semantic_coords length {} does not match layout width {} bytes",
+                    self.semantic_coords.len(),
+                    disk_bytes
+                )));
+            }
         } else if !self.semantic_coords.is_empty() {
-            w.write_all(&self.semantic_coords)?;
-            written += self.semantic_coords.len();
+            return Err(HoronError::InvalidOperation(format!(
+                "non-empty semantic_coords ({} bytes) for zero-dim layout",
+                self.semantic_coords.len()
+            )));
         }
 
         Ok(written)
@@ -143,11 +200,42 @@ pub fn write_snapshot<W: Write>(
     with_crc: bool,
     layout: &SemLayout,
 ) -> HoronResult<()> {
+    write_snapshot_with_raw_len(w, entries, compress, with_crc, layout).map(|_| ())
+}
+
+/// Serialize a snapshot section and return the raw (uncompressed) byte length
+/// of the entry payload — avoids a duplicate serialization pass in compaction.
+pub(crate) fn write_snapshot_with_raw_len<W: Write>(
+    w: &mut W,
+    entries: &[NodeEntry],
+    compress: bool,
+    with_crc: bool,
+    layout: &SemLayout,
+) -> HoronResult<usize> {
     // Serialize entries to buffer first — needed for byte length and CRC.
     let mut raw = Vec::new();
     for entry in entries {
         entry.write_to(&mut raw, layout)?;
     }
+    if raw.len() > MAX_SNAPSHOT_BYTES {
+        return Err(HoronError::InvalidOperation(format!(
+            "snapshot raw length {} exceeds format maximum {}",
+            raw.len(),
+            MAX_SNAPSHOT_BYTES
+        )));
+    }
+    let raw_len_u32 = u32::try_from(raw.len()).map_err(|_| {
+        HoronError::InvalidOperation(format!(
+            "snapshot raw length {} exceeds u32 maximum",
+            raw.len()
+        ))
+    })?;
+    let node_count_u32 = u32::try_from(entries.len()).map_err(|_| {
+        HoronError::InvalidOperation(format!(
+            "snapshot node count {} exceeds u32 maximum",
+            entries.len()
+        ))
+    })?;
 
     // An empty snapshot always takes the raw branch: the reader early-returns
     // on node_count == 0 without consuming a compressed_len field, so writing
@@ -155,13 +243,19 @@ pub fn write_snapshot<W: Write>(
     let compress = compress && !entries.is_empty();
 
     // snap_byte_len (decompressed size) + snap_node_count
-    w.write_all(&(raw.len() as u32).to_le_bytes())?;
-    w.write_all(&(entries.len() as u32).to_le_bytes())?;
+    w.write_all(&raw_len_u32.to_le_bytes())?;
+    w.write_all(&node_count_u32.to_le_bytes())?;
 
     if compress {
         let compressed = zstd::bulk::compress(&raw, 3)
             .map_err(|e| HoronError::CompressionError(e.to_string()))?;
-        w.write_all(&(compressed.len() as u32).to_le_bytes())?;
+        let comp_len_u32 = u32::try_from(compressed.len()).map_err(|_| {
+            HoronError::InvalidOperation(format!(
+                "compressed snapshot length {} exceeds u32 maximum",
+                compressed.len()
+            ))
+        })?;
+        w.write_all(&comp_len_u32.to_le_bytes())?;
         w.write_all(&compressed)?;
     } else {
         w.write_all(&raw)?;
@@ -170,7 +264,7 @@ pub fn write_snapshot<W: Write>(
     if with_crc {
         w.write_all(&crc32fast::hash(&raw).to_le_bytes())?;
     }
-    Ok(())
+    Ok(raw.len())
 }
 
 /// Read a snapshot section, returning all node entries.
@@ -315,7 +409,7 @@ mod tests {
         };
 
         let mut buf = Vec::new();
-        entry.write_to(&mut buf, &SemLayout::plain(0)).unwrap();
+        entry.write_to(&mut buf, &SemLayout::plain(3)).unwrap();
 
         let mut cursor = Cursor::new(&buf);
         let parsed = NodeEntry::read_from(&mut cursor, &SemLayout::plain(3)).unwrap();

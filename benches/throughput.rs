@@ -179,10 +179,11 @@ fn bench_wal_serialization(c: &mut Criterion) {
         }),
     };
 
+    let l16 = horon::SemLayout::plain(16);
     group.bench_function("write_insert_16sem", |b| {
         b.iter(|| {
             let mut buf = Vec::with_capacity(512);
-            sem_entry.write_to(&mut buf, &L0).unwrap();
+            sem_entry.write_to(&mut buf, &l16).unwrap();
             black_box(buf.len());
         })
     });

@@ -278,7 +278,7 @@ fn temporal_epochs_and_sidecars() {
     // Trajectory samples are the on-grid values (ranking-grade ~4.3 digits).
     for (i, expect) in [(0usize, 0.10f64), (1, 0.20), (2, 0.30)] {
         assert!(
-            (traj[i].1[0] - expect).abs() < 1.0 / 19_683.0,
+            (traj[i].1[0].to_f64() - expect).abs() < 1.0 / 19_683.0,
             "epoch {} sample {} vs {}",
             i,
             traj[i].1[0],

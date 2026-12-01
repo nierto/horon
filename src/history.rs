@@ -37,11 +37,13 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use g_math::fixed_point::Q64_64 as FixedPoint;
+
 use crate::error::{HoronError, HoronResult};
 use crate::format::{
-    EPOCH_FLAG_RESTAMP, EPOCH_FLAG_SPECULATIVE, FLAG_MEANING_ADDRESSED, HEADER_SIZE,
-    HIST_FLAG_GACL, HIST_FLAG_QUANTIZED, HIST_HEADER_SIZE, HIST_MAGIC, HIST_VERSION,
-    HIST_VERSION_QUANTIZED, MAX_HIST_BYTES, DIM_USER_DEFINED_START,
+    ALGO_ZSTD, DIM_USER_DEFINED_START, EPOCH_FLAG_RESTAMP, EPOCH_FLAG_SPECULATIVE,
+    FLAG_MEANING_ADDRESSED, HEADER_SIZE, HIST_FLAG_GACL, HIST_FLAG_QUANTIZED, HIST_HEADER_SIZE,
+    HIST_MAGIC, HIST_VERSION, HIST_VERSION_QUANTIZED, MAX_HIST_BYTES,
 };
 use crate::header::GeoHeader;
 use crate::quant::SemLayout;
@@ -103,8 +105,20 @@ pub(crate) fn write_segment(
     for e in entries {
         e.write_to(&mut raw, &layout)?;
     }
+    let raw_len = u32::try_from(raw.len()).map_err(|_| {
+        HoronError::InvalidOperation(format!(
+            "history segment raw length {} exceeds u32 maximum",
+            raw.len()
+        ))
+    })?;
     let compressed = zstd::bulk::compress(&raw, 3)
         .map_err(|e| HoronError::CompressionError(e.to_string()))?;
+    let comp_len = u32::try_from(compressed.len()).map_err(|_| {
+        HoronError::InvalidOperation(format!(
+            "history segment compressed length {} exceeds u32 maximum",
+            compressed.len()
+        ))
+    })?;
 
     let mut file = OpenOptions::new()
         .write(true)
@@ -126,8 +140,8 @@ pub(crate) fn write_segment(
     file.write_all(&[version, layout.dims as u8, layout_flags, 0])?;
     file.write_all(&first_seq.to_le_bytes())?;
     file.write_all(&end_seq.to_le_bytes())?;
-    file.write_all(&(raw.len() as u32).to_le_bytes())?;
-    file.write_all(&(compressed.len() as u32).to_le_bytes())?;
+    file.write_all(&raw_len.to_le_bytes())?;
+    file.write_all(&comp_len.to_le_bytes())?;
     file.write_all(&compressed)?;
     file.write_all(&crc32fast::hash(&raw).to_le_bytes())?;
     file.sync_all()?;
@@ -155,6 +169,42 @@ pub(crate) fn cleanup_orphan_segment_tmp(base: &Path) {
             log::warn!("removed orphaned history segment tempfile {}", name);
         }
     }
+}
+
+/// Scrub all WAL entries matching `should_purge` from every existing history
+/// sidecar segment (`<file>.hNNNNNN`) for `base`.
+///
+/// Touched segments are rewritten crash-safely (tmp + fsync + atomic rename),
+/// preserving `first_seq` / `end_seq` headers so `HoronHistory::is_complete`
+/// remains accurate even if `seq 1` belonged to a purged key. Epoch markers
+/// (`OP_EPOCH`, which carry an empty key) are never removed.
+///
+/// Returns `(segments_rewritten, entries_removed)`.
+pub(crate) fn scrub_segments<F>(
+    base: &Path,
+    expected: SemLayout,
+    should_purge: F,
+) -> HoronResult<(usize, usize)>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut scrubbed_segments = 0usize;
+    let mut removed_entries = 0usize;
+    for (n, seg_path) in list_segments(base) {
+        let (first_seq, end_seq, entries) = read_segment(&seg_path, expected)?;
+        let before = entries.len();
+        let kept: Vec<WalEntry> = entries
+            .into_iter()
+            .filter(|e| e.key.is_empty() || !should_purge(&e.key))
+            .collect();
+        let removed = before - kept.len();
+        if removed > 0 {
+            write_segment(base, n, expected, first_seq, end_seq, &kept)?;
+            scrubbed_segments += 1;
+            removed_entries += removed;
+        }
+    }
+    Ok((scrubbed_segments, removed_entries))
 }
 
 /// Read one segment: returns (first_seq, end_seq, entries).
@@ -205,8 +255,17 @@ fn read_segment(path: &Path, expected: SemLayout) -> HoronResult<(u32, u32, Vec<
     }
 
     let compressed = crate::format::read_bounded_vec(&mut file, comp_len, "history segment")?;
-    let raw = zstd::bulk::decompress(&compressed, raw_len)
-        .map_err(|e| HoronError::CompressionError(e.to_string()))?;
+    // Bounded streaming decode — avoids pre-allocating `raw_len` from an
+    // untrusted header field (matches snapshot::read_snapshot).
+    let raw = crate::compression::decompress(&compressed, ALGO_ZSTD, raw_len)?;
+    if raw.len() != raw_len {
+        return Err(HoronError::InvalidFormat(format!(
+            "{}: history segment decompressed to {} bytes, header declared {}",
+            path.display(),
+            raw.len(),
+            raw_len
+        )));
+    }
 
     let mut crc_buf = [0u8; 4];
     file.read_exact(&mut crc_buf)?;
@@ -301,9 +360,9 @@ pub enum DeltaKind {
     /// Key exists at both; its semantic coordinates moved.
     Moved {
         /// Per-dimension displacement (later − earlier) over the queried range.
-        displacement: Vec<f64>,
+        displacement: Vec<FixedPoint>,
         /// Euclidean length of the displacement.
-        distance: f64,
+        distance: FixedPoint,
     },
 }
 
@@ -367,7 +426,7 @@ impl HoronHistory {
         }
 
         // Live WAL entries (EOF/torn-tolerant, like recovery).
-        let (_count, _base_seq) = wal::read_wal_header(&mut file)?;
+        let (_count, wal_base_seq) = wal::read_wal_header(&mut file)?;
         let mut merged: BTreeMap<u32, WalEntry> = BTreeMap::new();
         if header.wal_compressed() {
             let algo = header.compression_algo();
@@ -389,14 +448,31 @@ impl HoronHistory {
         }
 
         // Sidecar segments (oldest first; duplicates deduped by seq).
+        // Track the earliest segment's `first_seq` so that a file whose seq 1
+        // entry was later erased via `Horon::purge` still recognizes that its
+        // retained history reaches back to the beginning of the log.
+        let mut earliest_seg_first: Option<u32> = None;
         for (_n, seg_path) in list_segments(path) {
-            let (_first, _end, entries) = read_segment(&seg_path, layout)?;
+            let (first_seq, _end, entries) = read_segment(&seg_path, layout)?;
+            earliest_seg_first = Some(match earliest_seg_first {
+                Some(cur) => cur.min(first_seq),
+                None => first_seq,
+            });
             for e in entries {
                 merged.entry(e.seq).or_insert(e);
             }
         }
 
-        let complete = merged.keys().next().is_none_or(|&first| first == 1);
+        // Complete history either reaches back to seq 1 (via an entry or a
+        // covering segment whose first_seq is 1 — e.g. after `purge`), or
+        // describes a brand-new empty file that has never been compacted past
+        // seq 1. A file compacted with HistoryRetention::Off has no sidecars
+        // and `wal_base_seq > 1`, so it reports incomplete.
+        let complete = match (earliest_seg_first, merged.keys().next()) {
+            (Some(1), _) => true,
+            (_, Some(&first)) => first == 1,
+            (_, None) => node_count == 0 && wal_base_seq <= 1,
+        };
         let entries: Vec<WalEntry> = merged.into_values().collect();
 
         // Collect original seals; drop compaction re-stamps (they only
@@ -467,7 +543,7 @@ impl HoronHistory {
     /// One key's semantic coordinates (decoded over `dim_range`) sampled at
     /// every **non-speculative** epoch seal, ascending by epoch. Epochs where
     /// the key does not exist (or has no coordinates yet) are omitted.
-    pub fn trajectory(&self, key: &str, dim_range: &Range<usize>) -> Vec<(u64, Vec<f64>)> {
+    pub fn trajectory(&self, key: &str, dim_range: &Range<usize>) -> Vec<(u64, Vec<FixedPoint>)> {
         let mut out = Vec::new();
         let mut current: Option<Vec<u8>> = None;
         let mut exists = false;
@@ -506,7 +582,16 @@ impl HoronHistory {
                         exists = false;
                         current = None;
                     }
-                    WalPayload::SetSemantic { coords } => current = Some(coords.clone()),
+                    WalPayload::SetSemantic { coords } => {
+                        // All-zero tail is the on-disk encoding of "not set"
+                        // (clear_semantic): remove the placement rather than
+                        // emitting an origin coordinate.
+                        if coords.iter().any(|&b| b != 0) {
+                            current = Some(coords.clone());
+                        } else {
+                            current = None;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -540,11 +625,14 @@ impl HoronHistory {
                 Some(node_a) => {
                     let ca = decode_range(&node_a.semantic, dim_range);
                     let cb = decode_range(&node_b.semantic, dim_range);
-                    let displacement: Vec<f64> =
-                        ca.iter().zip(&cb).map(|(x, y)| y - x).collect();
-                    let distance =
-                        displacement.iter().map(|d| d * d).sum::<f64>().sqrt();
-                    if distance > 0.0 {
+                    let displacement: Vec<FixedPoint> =
+                        ca.iter().zip(&cb).map(|(&x, &y)| y - x).collect();
+                    let dist_sq =
+                        g_math::fixed_point::imperative::fused::euclidean_distance_squared(
+                            &ca, &cb,
+                        );
+                    if dist_sq > FixedPoint::ZERO {
+                        let distance = dist_sq.sqrt();
                         out.push(KeyDelta {
                             key: key.clone(),
                             kind: DeltaKind::Moved { displacement, distance },
@@ -575,20 +663,28 @@ impl HoronHistory {
     fn apply(view: &mut HoronStateView, e: &WalEntry) {
         match &e.payload {
             WalPayload::Insert(node) => {
-                let s = view.nodes.entry(e.key.clone()).or_default();
-                s.data = node.data.clone();
-                s.metadata = node.metadata.clone();
+                // Concurrent ancestor creation can log the same INSERT twice;
+                // skip duplicates to match live WAL replay semantics.
+                if view.nodes.contains_key(&e.key) {
+                    return;
+                }
+                let mut s = StateNode {
+                    data: node.data.clone(),
+                    metadata: node.metadata.clone(),
+                    semantic: Vec::new(),
+                };
                 if !node.semantic_coords.is_empty()
                     && node.semantic_coords.iter().any(|&b| b != 0)
                 {
                     s.semantic = node.semantic_coords.clone();
                 }
+                view.nodes.insert(e.key.clone(), s);
             }
             WalPayload::Update { data, metadata } => {
                 let s = view.nodes.entry(e.key.clone()).or_default();
                 s.data = data.clone();
                 for (mk, mv) in metadata {
-                    s.metadata.push((mk.clone(), mv.clone()));
+                    upsert_meta(&mut s.metadata, mk, mv);
                 }
             }
             WalPayload::Delete => {
@@ -596,12 +692,16 @@ impl HoronHistory {
             }
             WalPayload::SetMeta { meta_key, meta_value } => {
                 if let Some(s) = view.nodes.get_mut(&e.key) {
-                    s.metadata.push((meta_key.clone(), meta_value.clone()));
+                    upsert_meta(&mut s.metadata, meta_key, meta_value);
                 }
             }
             WalPayload::SetSemantic { coords } => {
                 if let Some(s) = view.nodes.get_mut(&e.key) {
-                    s.semantic = coords.clone();
+                    if coords.iter().any(|&b| b != 0) {
+                        s.semantic = coords.clone();
+                    } else {
+                        s.semantic.clear();
+                    }
                 }
             }
             WalPayload::Epoch { .. } => {}
@@ -609,21 +709,28 @@ impl HoronHistory {
     }
 }
 
-/// Decode a dimension range of raw Q64.64 coordinates into f64 values.
-/// Dimensions past the end of `coords` decode as 0.0.
-fn decode_range(coords: &[u8], dim_range: &Range<usize>) -> Vec<f64> {
+fn upsert_meta(metadata: &mut Vec<(String, String)>, mk: &str, mv: &str) {
+    if let Some(existing) = metadata.iter_mut().find(|(k, _)| k == mk) {
+        existing.1 = mv.to_string();
+    } else {
+        metadata.push((mk.to_string(), mv.to_string()));
+    }
+}
+
+/// Decode a dimension range of raw Q64.64 coordinates into `FixedPoint` values.
+/// Dimensions past the end of `coords` decode as zero.
+fn decode_range(coords: &[u8], dim_range: &Range<usize>) -> Vec<FixedPoint> {
     dim_range
         .clone()
         .map(|dim| {
             let start = dim * 16;
             let end = start + 16;
             if coords.len() >= end {
-                g_math::fixed_point::Q64_64::from_raw(i128::from_le_bytes(
+                FixedPoint::from_raw(i128::from_le_bytes(
                     coords[start..end].try_into().unwrap(),
                 ))
-                .to_f64()
             } else {
-                0.0
+                FixedPoint::ZERO
             }
         })
         .collect()

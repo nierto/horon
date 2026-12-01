@@ -30,11 +30,11 @@ pub struct WalEntry {
 pub enum WalPayload {
     /// INSERT: full node entry.
     Insert(NodeEntry),
-    /// UPDATE: replacement data + metadata.
+    /// UPDATE: replacement data + optional metadata updates.
     Update {
         /// Replacement payload bytes for the node.
         data: Vec<u8>,
-        /// Replacement metadata pairs (replaces all existing metadata).
+        /// Metadata pairs merged into the existing node's metadata (empty preserves existing metadata).
         metadata: Vec<(String, String)>,
     },
     /// DELETE: no additional data.
@@ -73,43 +73,127 @@ impl WalEntry {
         w.write_all(&[self.op])?;
         // key
         let key_bytes = self.key.as_bytes();
-        w.write_all(&(key_bytes.len() as u16).to_le_bytes())?;
+        let key_len = u16::try_from(key_bytes.len()).map_err(|_| {
+            HoronError::InvalidOperation(format!(
+                "WAL key length {} exceeds u16 maximum",
+                key_bytes.len()
+            ))
+        })?;
+        w.write_all(&key_len.to_le_bytes())?;
         w.write_all(key_bytes)?;
 
         match &self.payload {
             WalPayload::Insert(entry) => {
                 // data
-                w.write_all(&(entry.data.len() as u32).to_le_bytes())?;
+                if entry.data.len() > MAX_ENTRY_DATA {
+                    return Err(HoronError::InvalidOperation(format!(
+                        "WAL entry data length {} exceeds maximum {}",
+                        entry.data.len(),
+                        MAX_ENTRY_DATA
+                    )));
+                }
+                let data_len = u32::try_from(entry.data.len()).map_err(|_| {
+                    HoronError::InvalidOperation(format!(
+                        "WAL data length {} exceeds u32 maximum",
+                        entry.data.len()
+                    ))
+                })?;
+                w.write_all(&data_len.to_le_bytes())?;
                 w.write_all(&entry.data)?;
                 // metadata
-                w.write_all(&(entry.metadata.len() as u16).to_le_bytes())?;
+                let meta_count = u16::try_from(entry.metadata.len()).map_err(|_| {
+                    HoronError::InvalidOperation(format!(
+                        "WAL metadata count {} exceeds u16 maximum",
+                        entry.metadata.len()
+                    ))
+                })?;
+                w.write_all(&meta_count.to_le_bytes())?;
                 for (mk, mv) in &entry.metadata {
                     let mk_b = mk.as_bytes();
                     let mv_b = mv.as_bytes();
-                    w.write_all(&(mk_b.len() as u16).to_le_bytes())?;
+                    let mk_len = u16::try_from(mk_b.len()).map_err(|_| {
+                        HoronError::InvalidOperation(format!(
+                            "WAL metadata key length {} exceeds u16 maximum",
+                            mk_b.len()
+                        ))
+                    })?;
+                    let mv_len = u16::try_from(mv_b.len()).map_err(|_| {
+                        HoronError::InvalidOperation(format!(
+                            "WAL metadata value length {} exceeds u16 maximum",
+                            mv_b.len()
+                        ))
+                    })?;
+                    w.write_all(&mk_len.to_le_bytes())?;
                     w.write_all(mk_b)?;
-                    w.write_all(&(mv_b.len() as u16).to_le_bytes())?;
+                    w.write_all(&mv_len.to_le_bytes())?;
                     w.write_all(mv_b)?;
                 }
                 // semantic coords
+                let disk_bytes = layout.disk_bytes();
                 if layout.quantized {
-                    if layout.disk_bytes() > 0 {
+                    if disk_bytes > 0 {
                         w.write_all(&layout.encode_tail(&entry.semantic_coords)?)?;
                     }
+                } else if disk_bytes > 0 {
+                    if entry.semantic_coords.is_empty() {
+                        w.write_all(&vec![0u8; disk_bytes])?;
+                    } else if entry.semantic_coords.len() == disk_bytes {
+                        w.write_all(&entry.semantic_coords)?;
+                    } else {
+                        return Err(HoronError::InvalidOperation(format!(
+                            "WAL INSERT semantic_coords length {} does not match layout width {}",
+                            entry.semantic_coords.len(),
+                            disk_bytes
+                        )));
+                    }
                 } else if !entry.semantic_coords.is_empty() {
-                    w.write_all(&entry.semantic_coords)?;
+                    return Err(HoronError::InvalidOperation(format!(
+                        "WAL INSERT non-empty semantic_coords ({} bytes) for zero-dim layout",
+                        entry.semantic_coords.len()
+                    )));
                 }
             }
             WalPayload::Update { data, metadata } => {
-                w.write_all(&(data.len() as u32).to_le_bytes())?;
+                if data.len() > MAX_ENTRY_DATA {
+                    return Err(HoronError::InvalidOperation(format!(
+                        "WAL update data length {} exceeds maximum {}",
+                        data.len(),
+                        MAX_ENTRY_DATA
+                    )));
+                }
+                let data_len = u32::try_from(data.len()).map_err(|_| {
+                    HoronError::InvalidOperation(format!(
+                        "WAL update data length {} exceeds u32 maximum",
+                        data.len()
+                    ))
+                })?;
+                w.write_all(&data_len.to_le_bytes())?;
                 w.write_all(data)?;
-                w.write_all(&(metadata.len() as u16).to_le_bytes())?;
+                let meta_count = u16::try_from(metadata.len()).map_err(|_| {
+                    HoronError::InvalidOperation(format!(
+                        "WAL update metadata count {} exceeds u16 maximum",
+                        metadata.len()
+                    ))
+                })?;
+                w.write_all(&meta_count.to_le_bytes())?;
                 for (mk, mv) in metadata {
                     let mk_b = mk.as_bytes();
                     let mv_b = mv.as_bytes();
-                    w.write_all(&(mk_b.len() as u16).to_le_bytes())?;
+                    let mk_len = u16::try_from(mk_b.len()).map_err(|_| {
+                        HoronError::InvalidOperation(format!(
+                            "WAL metadata key length {} exceeds u16 maximum",
+                            mk_b.len()
+                        ))
+                    })?;
+                    let mv_len = u16::try_from(mv_b.len()).map_err(|_| {
+                        HoronError::InvalidOperation(format!(
+                            "WAL metadata value length {} exceeds u16 maximum",
+                            mv_b.len()
+                        ))
+                    })?;
+                    w.write_all(&mk_len.to_le_bytes())?;
                     w.write_all(mk_b)?;
-                    w.write_all(&(mv_b.len() as u16).to_le_bytes())?;
+                    w.write_all(&mv_len.to_le_bytes())?;
                     w.write_all(mv_b)?;
                 }
             }
@@ -119,16 +203,35 @@ impl WalEntry {
             WalPayload::SetMeta { meta_key, meta_value } => {
                 let mk_b = meta_key.as_bytes();
                 let mv_b = meta_value.as_bytes();
-                w.write_all(&(mk_b.len() as u16).to_le_bytes())?;
+                let mk_len = u16::try_from(mk_b.len()).map_err(|_| {
+                    HoronError::InvalidOperation(format!(
+                        "WAL metadata key length {} exceeds u16 maximum",
+                        mk_b.len()
+                    ))
+                })?;
+                let mv_len = u16::try_from(mv_b.len()).map_err(|_| {
+                    HoronError::InvalidOperation(format!(
+                        "WAL metadata value length {} exceeds u16 maximum",
+                        mv_b.len()
+                    ))
+                })?;
+                w.write_all(&mk_len.to_le_bytes())?;
                 w.write_all(mk_b)?;
-                w.write_all(&(mv_b.len() as u16).to_le_bytes())?;
+                w.write_all(&mv_len.to_le_bytes())?;
                 w.write_all(mv_b)?;
             }
             WalPayload::SetSemantic { coords } => {
+                let disk_bytes = layout.disk_bytes();
                 if layout.quantized {
                     w.write_all(&layout.encode_tail(coords)?)?;
-                } else {
+                } else if coords.len() == disk_bytes {
                     w.write_all(coords)?;
+                } else {
+                    return Err(HoronError::InvalidOperation(format!(
+                        "WAL SET_SEMANTIC coords length {} does not match layout width {}",
+                        coords.len(),
+                        disk_bytes
+                    )));
                 }
             }
             WalPayload::Epoch { epoch_id, flags } => {

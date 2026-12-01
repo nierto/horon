@@ -50,3 +50,50 @@ jobs:
       - name: Determinism gate (explicit, for visibility in the job log)
         working-directory: horon
         run: cargo test --test determinism -- --nocapture
+
+  readers:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout horon
+        uses: actions/checkout@v4
+        with:
+          path: horon
+
+      - name: Checkout horon-engine (sibling path dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: nierto/horon-engine
+          path: horon-engine
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js (22+ for built-in zstd)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install zstd CLI (used by Python reader)
+        run: sudo apt-get update && sudo apt-get install -y zstd
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: horon
+
+      - name: Python reader conformance (15/15 corpus)
+        working-directory: horon
+        run: python3 readers/python/conformance.py
+
+      - name: JavaScript reader conformance (15/15 corpus)
+        working-directory: horon
+        run: node readers/js/conformance.mjs
+
+      - name: Live cross-language differential oracle (append + compaction)
+        working-directory: horon
+        run: bash readers/live_oracle.sh

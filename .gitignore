@@ -9,3 +9,5 @@ ROADMAP.md
 CLAUDE.md
 archive/
 .claude/
+__pycache__/
+*.pyc

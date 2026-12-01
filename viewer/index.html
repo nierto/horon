@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Horon .htt Viewer — Poincaré Ball &amp; Semantic Manifold</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <strong>Horon</strong>
+      <span class="subtitle">.htt Viewer</span>
+      <span id="wasmBadge" class="badge badge-loading">WASM loading…</span>
+    </div>
+
+    <div class="controls">
+      <label class="btn btn-primary" for="fileInput">Open .htt file</label>
+      <input id="fileInput" type="file" accept=".htt" hidden />
+
+      <select id="sampleSelect" class="select" title="Load a corpus fixture (requires local HTTP server from horon root)">
+        <option value="">Load corpus sample…</option>
+        <option value="../tests/corpus/09_deep_hierarchy.htt">09_deep_hierarchy.htt</option>
+        <option value="../tests/corpus/03_uncompressed.htt">03_uncompressed.htt</option>
+        <option value="../tests/corpus/11_meaning_addressed.htt">11_meaning_addressed.htt</option>
+        <option value="../tests/corpus/10_gacl.htt">10_gacl.htt</option>
+        <option value="../tests/corpus/12_quantized.htt">12_quantized.htt</option>
+        <option value="../tests/corpus/13_epochs.htt">13_epochs.htt</option>
+      </select>
+
+      <div class="tabs" role="tablist">
+        <button id="tabPoincare" class="tab active" role="tab" aria-selected="true">Poincaré Disk</button>
+        <button id="tabSemantic" class="tab" role="tab" aria-selected="false">Semantic Manifold</button>
+      </div>
+
+      <button id="resetViewBtn" class="btn" title="Recenter disk at origin">Reset View</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="stage-wrap" id="dropZone">
+      <canvas id="stage"></canvas>
+
+      <div id="emptyPrompt" class="empty-prompt">
+        <h2>Drop any <code>.htt</code> file here</h2>
+        <p>
+          Reads snapshots, WAL tails, TQ1.9 semantic vectors, GACL bands, and epochs
+          via <code>readers/js/htt_reader.mjs</code>, and computes exact Q64.64
+          Poincaré coordinates via WebAssembly <code>horon-engine</code>.
+        </p>
+        <p class="hint">
+          Click any node to inspect &amp; Möbius-recenter · Drag to rotate/pan · Scroll to zoom
+        </p>
+      </div>
+
+      <div id="stageHud" class="hud hidden">
+        <div id="poincareControls" class="hud-row">
+          <label>Projection
+            <select id="projSelect" class="select-sm">
+              <option value="0,1">Axes (x, y)</option>
+              <option value="0,2">Axes (x, z)</option>
+              <option value="1,2">Axes (y, z)</option>
+              <option value="2,3">Axes (z, w)</option>
+              <option value="3d">3D Ball (x, y, z)</option>
+            </select>
+          </label>
+          <label class="checkbox-label">
+            <input id="showEdges" type="checkbox" checked /> Edges
+          </label>
+          <label class="checkbox-label">
+            <input id="showLabels" type="checkbox" checked /> Labels
+          </label>
+        </div>
+
+        <div id="semanticControls" class="hud-row hidden">
+          <label>X dim <select id="semX" class="select-sm"></select></label>
+          <label>Y dim <select id="semY" class="select-sm"></select></label>
+          <span id="semSummary" class="muted"></span>
+        </div>
+
+        <div class="hud-row">
+          <input id="searchInput" class="search" type="search" placeholder="Filter keys (e.g. /alpha)…" />
+          <span id="statsLine" class="muted"></span>
+        </div>
+      </div>
+    </section>
+
+    <aside class="inspector">
+      <div class="panel">
+        <h3>File Header</h3>
+        <div id="headerInfo" class="kv muted">No file loaded.</div>
+      </div>
+
+      <div class="panel">
+        <h3>Selected Node</h3>
+        <div id="nodeInfo" class="muted">Click any node in the visualization to inspect it.</div>
+      </div>
+
+      <div class="panel panel-grow">
+        <h3>Nodes <span id="nodeCountBadge" class="pill">0</span></h3>
+        <ul id="nodeList" class="node-list"></ul>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="./viewer.js"></script>
+</body>
+</html>

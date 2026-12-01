@@ -1,0 +1,40 @@
+{
+  "name": "@geodineum/horon-reader",
+  "version": "0.17.0",
+  "description": "Zero-dependency JavaScript/TypeScript reader for Horon (.htt) hyperbolic tree files (Node.js and browser)",
+  "type": "module",
+  "main": "./htt_reader.mjs",
+  "types": "./htt_reader.d.ts",
+  "exports": {
+    ".": {
+      "types": "./htt_reader.d.ts",
+      "import": "./htt_reader.mjs"
+    }
+  },
+  "files": [
+    "htt_reader.mjs",
+    "htt_reader.d.ts",
+    "README.md"
+  ],
+  "keywords": [
+    "horon",
+    "htt",
+    "hyperbolic",
+    "poincare",
+    "file-format",
+    "reader",
+    "fixed-point"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Geodineum/horon",
+    "directory": "readers/js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node conformance.mjs"
+  }
+}

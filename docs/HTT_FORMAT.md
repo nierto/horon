@@ -229,8 +229,8 @@ sem_coords      [u8]      semantic_dims>0   semantic_dims × 16 bytes
 --- UPDATE (op = 0x02) ---
 data_len        u32 LE
 data            [u8]                        New payload bytes
-meta_count      u16 LE                      Full metadata replacement
-  mk_len/mk/mv_len/mv
+meta_count      u16 LE                      Metadata updates merged into existing
+  mk_len/mk/mv_len/mv                       node metadata (0 = keep existing)
 
 --- DELETE (op = 0x03) ---
 (no additional fields)
