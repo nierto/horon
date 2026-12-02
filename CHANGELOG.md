@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.18.0 - 2026-12-02
+
+### Changed
+
+- **horon-engine 0.10.0 → 0.11.0:** Inherits G23 delta-overlay semantic VP-tree
+  (1,284× faster write→query), G22 geodesics & exact subtree queries, G28
+  parallel bulk embed & slice warm-up, and G29 pluggable placement seam. Zero
+  `.htt` format break — all 15/15 corpus files and golden determinism CRCs stay
+  byte-identical.
+- **`PurgeReport::residual_bytes` (F29):** `Horon::purge` and `Horon::purge_prefix`
+  now verify zero residual matching keys/bytes post-compaction and report
+  `residual_bytes` on `PurgeReport`.
+- **`HoronReader::store()`:** Exposed read-only access to the underlying
+  in-memory engine `Store` (matching `Horon::store()`).
+
+### Added
+
+- **Zero-server static HTTP/S3 `Range` live replication (F31):** Added
+  `HoronPuller`, `HttpRangeTransport`, `StdHttpTransport`, `PullOutcome`,
+  `FullSyncReason`, `HoronPuller::sync_reader`, and `htt pull <url> <local.htt>
+  [--watch N]` with zero extra crate dependencies. Polls via `HEAD` (0 bytes when
+  up-to-date), streams newly appended WAL tail bytes via `GET Range`, verifies
+  WAL CRC32 & sequence continuity in memory before touching disk, persists
+  `.pull.etag`, and falls back atomically on remote compaction.
+- **Optional deterministic `topon` label encoding (F27 & F38):** Added
+  feature-gated `features = ["topon"]` (`topon 0.4.0`) exposing `LabelEncoder`,
+  `hyperboloid_to_poincare`, `Horon::set_semantic_labeled`,
+  `set_semantic_domain`, and `set_semantic_tag` — deterministic Q64.64 semantic
+  vectors strictly in `(-1, 1)` (TQ1.9 v4 & Hilbert v3 native) with zero ML
+  models. Wired `--label-col`/`--domain-col`/`--tag-col` (and `--*-field`) plus
+  `--topon-dims` into `htt import-csv`, `import-json`, and `import-sqlite`.
+- **G22 GACL-enforced passthroughs:** Exposed `Horon::nearest_in_subtree`,
+  `Horon::nearest_semantic_in_subtree`, `Horon::hyperbolic_midpoint`, and
+  `Horon::geodesic_path` with full GACL read filtering, and refreshed
+  `viewer/horon_engine.wasm`.
+
 ## 0.17.0 - 2026-12-01
 
 ### Breaking / Changed
