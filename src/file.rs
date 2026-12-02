@@ -147,6 +147,9 @@ pub struct PurgeReport {
     pub scrubbed_segments: usize,
     /// Number of archived WAL entries scrubbed from history sidecars.
     pub removed_history_entries: usize,
+    /// Residual payload/WAL bytes matching the purged predicate after compaction
+    /// and sidecar scrubbing (`0` on a clean erasure).
+    pub residual_bytes: usize,
 }
 
 /// Configuration for Horon.
@@ -585,6 +588,9 @@ pub struct HoronCore {
     /// WAL replay (`OP_EPOCH` entries) at open; survives compaction via a
     /// re-stamped marker in the fresh WAL.
     current_epoch: AtomicU64,
+    /// Cached `topon` label encoder sized to this file's user semantic dims.
+    #[cfg(feature = "topon")]
+    label_encoder: OnceLock<crate::labeled::LabelEncoder>,
 }
 
 const MAX_HILBERT_DIMS: usize = 8;
@@ -946,6 +952,8 @@ impl HoronCore {
             partial,
             ma_bounds,
             current_epoch: AtomicU64::new(0),
+            #[cfg(feature = "topon")]
+            label_encoder: OnceLock::new(),
         })
     }
 
@@ -1098,6 +1106,8 @@ impl HoronCore {
             partial,
             ma_bounds,
             current_epoch: AtomicU64::new(replayed_epoch.get()),
+            #[cfg(feature = "topon")]
+            label_encoder: OnceLock::new(),
         })
     }
 
@@ -1291,6 +1301,8 @@ impl HoronCore {
             partial,
             ma_bounds,
             current_epoch: AtomicU64::new(replayed_epoch.get()),
+            #[cfg(feature = "topon")]
+            label_encoder: OnceLock::new(),
         })
     }
 
@@ -1855,10 +1867,28 @@ impl HoronCore {
             fsync_dir(&self.path)?;
         }
 
+        // Verify zero residual matching live keys remain after compaction + scrub.
+        let mut residual_bytes = 0usize;
+        for k in self.store.list("/")? {
+            if should_purge(&k) {
+                residual_bytes += k.len() + self.store.get(&k).map(|d| d.len()).unwrap_or(0);
+            }
+        }
+        if let Some(p) = &self.partial {
+            let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+            let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
+            for loc in &view.entries {
+                if should_purge(&loc.key) && !tombs.contains(&loc.key) {
+                    residual_bytes += loc.key.len() + loc.len as usize;
+                }
+            }
+        }
+
         Ok(PurgeReport {
             removed_live,
             scrubbed_segments,
             removed_history_entries,
+            residual_bytes,
         })
     }
 
@@ -2083,6 +2113,92 @@ impl HoronCore {
         Ok(self.store.get_semantic(&key)?)
     }
 
+    /// Borrow (lazily initializing once) the deterministic `topon`
+    /// [`LabelEncoder`](crate::labeled::LabelEncoder) sized to this file's
+    /// user semantic dimensions (`semantic_dims - 16`).
+    #[cfg(feature = "topon")]
+    pub fn label_encoder(&self) -> HoronResult<&crate::labeled::LabelEncoder> {
+        let user_dims = (self.header.semantic_dims as usize).saturating_sub(DIM_USER_DEFINED_START);
+        if user_dims == 0 {
+            return Err(HoronError::Config(format!(
+                "set_semantic_labeled requires semantic_dims > {} (currently {})",
+                DIM_USER_DEFINED_START, self.header.semantic_dims
+            )));
+        }
+        if let Some(enc) = self.label_encoder.get() {
+            return Ok(enc);
+        }
+        let enc = crate::labeled::LabelEncoder::new(user_dims)?;
+        Ok(self.label_encoder.get_or_init(|| enc))
+    }
+
+    /// Deterministically encode one or more slash-separated taxonomy labels
+    /// (e.g. `&["science/physics/quantum"]`) into raw Q64.64 semantic bytes
+    /// suitable for [`nearest_semantic`](Self::nearest_semantic) queries.
+    ///
+    /// Uses `topon`'s zero-float `HierarchicalHasher` projected into the open
+    /// Poincaré ball `(-1, 1)` (natively compatible with TQ1.9 and Hilbert v3).
+    #[cfg(feature = "topon")]
+    pub fn encode_semantic_labels(&self, labels: &[&str]) -> HoronResult<Vec<u8>> {
+        let enc = self.label_encoder()?;
+        let user_vals = enc.encode_labels(labels)?;
+        enc.pack_semantic_bytes(&user_vals, None)
+    }
+
+    /// Assign deterministic semantic coordinates to `key` from one or more
+    /// slash-separated taxonomy labels (e.g. `&["science/physics/quantum"]`),
+    /// preserving any existing GACL bands in reserved dims `0..16`.
+    ///
+    /// Thread-safe; persisted to the WAL (and quantized automatically if the
+    /// file was created with `quantized_semantic: true`).
+    #[cfg(feature = "topon")]
+    pub fn set_semantic_labeled(&self, key: &str, labels: &[&str]) -> HoronResult<()> {
+        let norm_key = normalize_key(key);
+        self.check_write(&norm_key)?;
+        let enc = self.label_encoder()?;
+        let user_vals = enc.encode_labels(labels)?;
+        let existing = self.get_semantic_raw_unchecked(&norm_key);
+        let packed = enc.pack_semantic_bytes(&user_vals, existing.as_deref())?;
+        self.set_semantic(&norm_key, packed)
+    }
+
+    /// Assign deterministic semantic coordinates to `key` from a dot-separated
+    /// domain name (e.g. `"api.payments.stripe.com"`), preserving reserved
+    /// dims `0..16`.
+    #[cfg(feature = "topon")]
+    pub fn set_semantic_domain(&self, key: &str, domain: &str) -> HoronResult<()> {
+        let norm_key = normalize_key(key);
+        self.check_write(&norm_key)?;
+        let enc = self.label_encoder()?;
+        let user_vals = enc.encode_domain(domain)?;
+        let existing = self.get_semantic_raw_unchecked(&norm_key);
+        let packed = enc.pack_semantic_bytes(&user_vals, existing.as_deref())?;
+        self.set_semantic(&norm_key, packed)
+    }
+
+    /// Assign deterministic semantic coordinates to `key` from a flat
+    /// categorical tag via `topon::SpeedHasher` (`[-1, 1]` unit sphere),
+    /// preserving reserved dims `0..16`.
+    #[cfg(feature = "topon")]
+    pub fn set_semantic_tag(&self, key: &str, tag: &str) -> HoronResult<()> {
+        let norm_key = normalize_key(key);
+        self.check_write(&norm_key)?;
+        let enc = self.label_encoder()?;
+        let user_vals = enc.encode_tag(tag)?;
+        let existing = self.get_semantic_raw_unchecked(&norm_key);
+        let packed = enc.pack_semantic_bytes(&user_vals, existing.as_deref())?;
+        self.set_semantic(&norm_key, packed)
+    }
+
+    #[cfg(feature = "topon")]
+    fn get_semantic_raw_unchecked(&self, norm_key: &str) -> Option<Vec<u8>> {
+        if let Some(p) = &self.partial {
+            partial_get_semantic(&self.store, p, norm_key).ok()
+        } else {
+            self.store.get_semantic(norm_key).ok()
+        }
+    }
+
     /// List immediate children. Lock-free.
     /// When GACL is active, only children the caller can read are returned.
     pub fn children(&self, path: &str) -> HoronResult<Vec<String>> {
@@ -2247,6 +2363,73 @@ impl HoronCore {
         }
         let outliers = self.store.find_outliers(prefix, z_threshold, dim_range)?;
         Ok(self.retain_readable(outliers, |o| o.key.as_str()))
+    }
+
+    /// Find the `k` nearest embedded nodes within the subtree rooted at `prefix`.
+    /// Lock-free. When GACL is active, inaccessible nodes are filtered out.
+    pub fn nearest_in_subtree(
+        &self,
+        prefix: &str,
+        coords: &[FixedPoint],
+        k: usize,
+    ) -> HoronResult<Vec<(String, FixedPoint)>> {
+        if self.partial.is_some() {
+            return Err(HoronError::Config(
+                "nearest_in_subtree is not supported in partial_reads mode".into(),
+            ));
+        }
+        let hits = self.store.nearest_in_subtree(prefix, coords, k)?;
+        Ok(self.retain_readable(hits, |(key, _)| key.as_str()))
+    }
+
+    /// Find the `k` nearest nodes by Euclidean semantic distance over `dim_range`,
+    /// restricted to the subtree rooted at `prefix`. Lock-free.
+    pub fn nearest_semantic_in_subtree(
+        &self,
+        prefix: &str,
+        query_coords: &[u8],
+        k: usize,
+        dim_range: std::ops::Range<usize>,
+    ) -> HoronResult<Vec<(String, FixedPoint)>> {
+        if self.partial.is_some() {
+            return Err(HoronError::Config(
+                "nearest_semantic_in_subtree is not supported in partial_reads mode".into(),
+            ));
+        }
+        let hits = self
+            .store
+            .nearest_semantic_in_subtree(prefix, query_coords, k, dim_range)?;
+        Ok(self.retain_readable(hits, |(key, _)| key.as_str()))
+    }
+
+    /// Compute the exact Q64.64 hyperbolic midpoint between two embedded nodes.
+    /// Lock-free. When GACL is active, both nodes must be readable.
+    pub fn hyperbolic_midpoint(
+        &self,
+        key_a: &str,
+        key_b: &str,
+    ) -> HoronResult<Vec<FixedPoint>> {
+        let a = normalize_key(key_a);
+        let b = normalize_key(key_b);
+        self.check_read(&a)?;
+        self.check_read(&b)?;
+        Ok(self.store.hyperbolic_midpoint(&a, &b)?)
+    }
+
+    /// Sample `steps + 1` points equally spaced in hyperbolic arc length along
+    /// the exact geodesic connecting embedded nodes `key_a` and `key_b`.
+    /// Lock-free. When GACL is active, both endpoints must be readable.
+    pub fn geodesic_path(
+        &self,
+        key_a: &str,
+        key_b: &str,
+        steps: usize,
+    ) -> HoronResult<Vec<Vec<FixedPoint>>> {
+        let a = normalize_key(key_a);
+        let b = normalize_key(key_b);
+        self.check_read(&a)?;
+        self.check_read(&b)?;
+        Ok(self.store.geodesic_path(&a, &b, steps)?)
     }
 
     /// Find all nodes within a hyperbolic distance of an existing node.
@@ -4755,5 +4938,10 @@ impl HoronReader {
             return self.len() == 0;
         }
         self.store.is_empty()
+    }
+
+    /// Read-only access to the underlying in-memory engine [`Store`].
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 }

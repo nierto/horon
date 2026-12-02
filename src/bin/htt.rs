@@ -2,17 +2,21 @@
 //!
 //! ```text
 //! htt import-csv    <in.csv> <out.htt> --path-cols A,B [--key-col C]
-//!                   [--dim-cols X,Y,Z] [--meaning-addressed]
+//!                   [--dim-cols X,Y,Z] [--label-col L | --domain-col D | --tag-col T]
+//!                   [--topon-dims N] [--meaning-addressed] [--quantized]
 //! htt import-fs     <root-dir> <out.htt> [--max-bytes N] [--meaning-addressed]
 //! htt import-json   <in.json|in.yaml> <out.htt> [--dim-fields a,b]
-//!                   [--meaning-addressed] [--quantized]
+//!                   [--label-field L | --domain-field D | --tag-field T]
+//!                   [--topon-dims N] [--meaning-addressed] [--quantized]
 //! htt import-sqlite <db.sqlite> <out.htt> [--tables t1,t2]
 //!                   [--dim-cols t.c,...] [--key-cols t.c,...]
-//!                   [--meaning-addressed] [--quantized]
+//!                   [--label-col [t.]c | --domain-col [t.]c | --tag-col [t.]c]
+//!                   [--topon-dims N] [--meaning-addressed] [--quantized]
 //! htt import-vec    <in.jsonl> <out.htt> [--id-field id] [--vector-field vector]
 //!                   [--take-dims N] [--meaning-addressed] [--quantized]
 //! htt inspect       <file.htt>
 //! htt query         <file.htt> <key> [k]
+//! htt pull          <url> <local.htt> [--watch <seconds>]
 //! ```
 //!
 //! Build: cargo build --release --features import
@@ -38,27 +42,34 @@ fn main() {
         Some("import-vec") => import_vec(&args[1..]),
         Some("inspect") => inspect(&args[1..]),
         Some("query") => query(&args[1..]),
+        Some("pull") => pull(&args[1..]),
         _ => {
             eprintln!(
                 "htt — manage .htt files\n\n\
                  USAGE:\n\
                  \x20 htt import-csv <in.csv> <out.htt> --path-cols A,B [--key-col C]\n\
-                 \x20                [--dim-cols X,Y,Z] [--meaning-addressed]\n\
+                 \x20                [--dim-cols X,Y,Z] [--label-col L|--domain-col D|--tag-col T]\n\
+                 \x20                [--topon-dims N] [--meaning-addressed] [--quantized]\n\
                  \x20 htt import-fs  <root-dir> <out.htt> [--max-bytes N] [--meaning-addressed]\n\
                  \x20 htt import-json <in.json|.yaml> <out.htt> [--dim-fields a,b]\n\
-                 \x20                [--meaning-addressed] [--quantized]\n\
+                 \x20                [--label-field L|--domain-field D|--tag-field T]\n\
+                 \x20                [--topon-dims N] [--meaning-addressed] [--quantized]\n\
                  \x20 htt import-sqlite <db.sqlite> <out.htt> [--tables t1,t2]\n\
                  \x20                [--dim-cols t.c,...] [--key-cols t.c,...]\n\
-                 \x20                [--meaning-addressed] [--quantized]\n\
+                 \x20                [--label-col [t.]c|--domain-col [t.]c|--tag-col [t.]c]\n\
+                 \x20                [--topon-dims N] [--meaning-addressed] [--quantized]\n\
                  \x20 htt import-vec <in.jsonl> <out.htt> [--id-field id]\n\
                  \x20                [--vector-field vector] [--take-dims N]\n\
                  \x20                [--meaning-addressed] [--quantized]\n\
                  \x20 htt inspect    <file.htt>\n\
-                 \x20 htt query      <file.htt> <key> [k]\n\n\
+                 \x20 htt query      <file.htt> <key> [k]\n\
+                 \x20 htt pull       <url> <local.htt> [--watch <seconds>]\n\n\
                  import-csv: --path-cols columns become the folder hierarchy, --dim-cols\n\
                  numeric columns become semantic dimensions (auto-normalized), all other\n\
-                 columns become metadata. --meaning-addressed stores the file so that\n\
-                 similar rows are physically adjacent bytes (format v3).\n\n\
+                 columns become metadata. --label-col / --domain-col / --tag-col derive\n\
+                 deterministic topon semantic coordinates (default --topon-dims 8) with zero\n\
+                 ML models; taxonomy columns accept semicolon-separated paths (a/b;c/d).\n\
+                 --meaning-addressed stores similar rows physically adjacent (v3/v4).\n\n\
                  import-fs: mirrors a directory tree; dimensions are log2(size), depth,\n\
                  and age in days. Files over --max-bytes (default 65536) are skipped.\n\n\
                  import-json: nested objects/arrays become paths, scalar members become\n\
@@ -73,7 +84,11 @@ fn main() {
                  quantized-storage pairing: --quantized stores dims at 2 bytes each (TQ1.9, range\n\
                  ±1.49987 — unit-norm embeddings fit comfortably); recommended for\n\
                  vector corpora. --take-dims N keeps the leading N components\n\
-                 (legitimate for matryoshka-style embeddings, lossy otherwise)."
+                 (legitimate for matryoshka-style embeddings, lossy otherwise).\n\n\
+                 pull: zero-server live replication over static HTTP/S3. Fetches only\n\
+                 new WAL tail bytes via HTTP Range requests, falling back to an atomic\n\
+                 full snapshot download whenever the remote compacts. Pass --watch N\n\
+                 to poll every N seconds."
             );
             exit(2);
         }
@@ -106,6 +121,11 @@ fn has_flag(args: &[String], name: &str) -> bool {
 const VALUE_FLAGS: &[&str] = &[
     "--path-cols", "--dim-cols", "--key-col", "--max-bytes",
     "--dim-fields", "--tables", "--key-cols", "--id-field", "--vector-field", "--take-dims",
+    "--label-col", "--domain-col", "--tag-col",
+    "--label-field", "--domain-field", "--tag-field",
+    "--topon-dims", "--watch",
+    "--epochs", "--prefix", "--dims", "--concepts", "--top", "--outlier-z", "--bridge-min",
+    "--bridge-max-sem",
 ];
 
 fn positional(args: &[String], n: usize) -> Result<&str, String> {
@@ -271,6 +291,117 @@ fn json_number_to_fixed(v: &serde_json::Value) -> Result<FixedPoint, DimParseErr
 }
 
 // ---------------------------------------------------------------------------
+// F38: Deterministic `topon` auto-coordinates for import pipelines
+// ---------------------------------------------------------------------------
+
+const DEFAULT_TOPON_DIMS: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+enum ToponMode {
+    Taxonomy,
+    Domain,
+    Tag,
+}
+
+struct ToponSpec {
+    col: String,
+    mode: ToponMode,
+    dims: usize,
+    encoder: horon::LabelEncoder,
+}
+
+impl ToponSpec {
+    fn encode_value(&self, raw: &str) -> Result<Vec<FixedPoint>, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(vec![FixedPoint::ZERO; self.dims]);
+        }
+        match self.mode {
+            ToponMode::Taxonomy => {
+                let parts: Vec<&str> = trimmed
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.is_empty() {
+                    Ok(vec![FixedPoint::ZERO; self.dims])
+                } else {
+                    self.encoder.encode_labels(&parts).map_err(|e| e.to_string())
+                }
+            }
+            ToponMode::Domain => self.encoder.encode_domain(trimmed).map_err(|e| e.to_string()),
+            ToponMode::Tag => self.encoder.encode_tag(trimmed).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn mode_label(&self) -> &'static str {
+        match self.mode {
+            ToponMode::Taxonomy => "taxonomy",
+            ToponMode::Domain => "domain",
+            ToponMode::Tag => "tag",
+        }
+    }
+}
+
+fn parse_topon_spec(args: &[String]) -> Result<Option<ToponSpec>, String> {
+    let label = flag_value(args, "--label-col").or_else(|| flag_value(args, "--label-field"));
+    let domain = flag_value(args, "--domain-col").or_else(|| flag_value(args, "--domain-field"));
+    let tag = flag_value(args, "--tag-col").or_else(|| flag_value(args, "--tag-field"));
+
+    let chosen = [
+        label.map(|c| (c, ToponMode::Taxonomy)),
+        domain.map(|c| (c, ToponMode::Domain)),
+        tag.map(|c| (c, ToponMode::Tag)),
+    ];
+    let present: Vec<(&str, ToponMode)> = chosen.into_iter().flatten().collect();
+    if present.len() > 1 {
+        return Err("specify at most one of --label-col, --domain-col, or --tag-col".into());
+    }
+    let Some((col, mode)) = present.into_iter().next() else {
+        return Ok(None);
+    };
+
+    let dims: usize = match flag_value(args, "--topon-dims") {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| format!("--topon-dims must be a positive integer, got '{}'", v))?,
+        None => DEFAULT_TOPON_DIMS,
+    };
+    if dims == 0 || USER_DIM_START + dims > u8::MAX as usize {
+        return Err(format!(
+            "--topon-dims must be in 1..={}, got {}",
+            u8::MAX as usize - USER_DIM_START,
+            dims
+        ));
+    }
+    let encoder = horon::LabelEncoder::new(dims).map_err(|e| e.to_string())?;
+    Ok(Some(ToponSpec {
+        col: col.to_string(),
+        mode,
+        dims,
+        encoder,
+    }))
+}
+
+/// Merge numeric bounds with `topon`'s native `[-1, 1]` range.
+fn merge_topon_bounds(
+    numeric_bounds: Option<(FixedPoint, FixedPoint)>,
+    has_topon: bool,
+) -> (FixedPoint, FixedPoint) {
+    let neg_one = FixedPoint::from_int(-1);
+    let one = FixedPoint::from_int(1);
+    match (numeric_bounds, has_topon) {
+        (None, true) => (neg_one, one),
+        (None, false) => (FixedPoint::ZERO, one),
+        (Some((lo, hi)), false) => (lo, hi),
+        (Some((lo, hi)), true) => (
+            if lo < neg_one { lo } else { neg_one },
+            if hi > one { hi } else { one },
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // import-csv
 // ---------------------------------------------------------------------------
 
@@ -286,9 +417,11 @@ fn import_csv(args: &[String]) -> Result<(), String> {
         .map(|v| v.split(',').map(str::trim).collect())
         .unwrap_or_default();
     let key_col = flag_value(args, "--key-col");
+    let topon_spec = parse_topon_spec(args)?;
     let meaning_addressed = has_flag(args, "--meaning-addressed");
-    if meaning_addressed && dim_cols.is_empty() {
-        return Err("--meaning-addressed requires --dim-cols".into());
+    let quantized = has_flag(args, "--quantized");
+    if meaning_addressed && dim_cols.is_empty() && topon_spec.is_none() {
+        return Err("--meaning-addressed requires --dim-cols or --label-col/--domain-col/--tag-col".into());
     }
 
     let headers = csv_headers(input)?;
@@ -301,28 +434,21 @@ fn import_csv(args: &[String]) -> Result<(), String> {
     let path_idx: Vec<usize> = path_cols.iter().map(|c| col_idx(c)).collect::<Result<_, _>>()?;
     let dim_idx: Vec<usize> = dim_cols.iter().map(|c| col_idx(c)).collect::<Result<_, _>>()?;
     let key_idx = key_col.map(|c| col_idx(c)).transpose()?;
+    let topon_idx = topon_spec.as_ref().map(|s| col_idx(&s.col)).transpose()?;
 
-    // The on-disk semantic_dims field is a u8: reserved dims + user dims must
-    // fit in it, or the count would silently wrap and corrupt the file.
-    let total_dims = USER_DIM_START + dim_idx.len();
-    if total_dims > u8::MAX as usize {
-        return Err(format!(
-            "too many --dim-cols: {} user dims + {} reserved = {} exceeds the {}-dimension format limit",
-            dim_idx.len(), USER_DIM_START, total_dims, u8::MAX
-        ));
-    }
+    let topon_dims = topon_spec.as_ref().map_or(0, |s| s.dims);
+    let user_dims = dim_idx.len() + topon_dims;
+    check_dims(user_dims, quantized)?;
+    let total_dims = USER_DIM_START + user_dims;
 
     if Path::new(output).exists() {
         return Err(format!("refusing to overwrite existing file: {}", output));
     }
 
-    // Pass 1 (streaming): running min/max over dim values for global
-    // normalization bounds. Rows are not buffered — only the min/max survive,
-    // so memory does not grow with the CSV. Non-numeric or non-finite dim
-    // values (NaN/inf parse as valid f64 and would poison the bounds) are
-    // rejected here with a row number.
-    let bounds = if dim_idx.is_empty() {
-        (FixedPoint::from_int(0), FixedPoint::from_int(1))
+    // Pass 1 (streaming): running min/max over numeric dim values for global
+    // normalization bounds (plus TQ1.9 range check when --quantized).
+    let numeric_bounds = if dim_idx.is_empty() {
+        None
     } else {
         let mut seen = false;
         let mut lo = FixedPoint::from_int(0);
@@ -342,6 +468,9 @@ fn import_csv(args: &[String]) -> Result<(), String> {
                         n + 2, raw, headers[i]
                     ),
                 })?;
+                if quantized {
+                    check_tq19_range(v, &format!("row {} col '{}'", n + 2, headers[i]))?;
+                }
                 if !seen {
                     lo = v;
                     hi = v;
@@ -352,11 +481,15 @@ fn import_csv(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        if seen { pad_bounds(lo, hi) } else { (FixedPoint::from_int(0), FixedPoint::from_int(1)) }
+        seen.then(|| pad_bounds(lo, hi))
     };
+    let bounds = merge_topon_bounds(numeric_bounds, topon_spec.is_some());
 
-    let gf = Horon::open_with_config(output, build_config(dim_idx.len(), meaning_addressed, bounds, false))
-        .map_err(|e| e.to_string())?;
+    let gf = Horon::open_with_config(
+        output,
+        build_config(user_dims, meaning_addressed, bounds, quantized),
+    )
+    .map_err(|e| e.to_string())?;
 
     // Pass 2 (streaming): insert. Keys are tracked in a set only to report
     // collisions (rows that map to the same key silently upsert); this holds
@@ -394,15 +527,18 @@ fn import_csv(args: &[String]) -> Result<(), String> {
                 let _ = gf.set_meta(&key, header, val);
             }
         }
-        if !dim_idx.is_empty() {
-            // Pass 1 already validated these as finite numbers.
-            let vals: Vec<FixedPoint> = dim_idx
-                .iter()
-                .map(|&i| {
+        if user_dims > 0 {
+            let mut vals: Vec<FixedPoint> = Vec::with_capacity(user_dims);
+            for &i in &dim_idx {
+                vals.push(
                     parse_dim(row.get(i).unwrap_or("0").trim())
-                        .unwrap_or_else(|_| FixedPoint::from_int(0))
-                })
-                .collect();
+                        .unwrap_or_else(|_| FixedPoint::from_int(0)),
+                );
+            }
+            if let (Some(spec), Some(ti)) = (&topon_spec, topon_idx) {
+                let raw_label = row.get(ti).unwrap_or("");
+                vals.extend(spec.encode_value(raw_label)?);
+            }
             gf.set_semantic(&key, encode_dims(&vals, total_dims))
                 .map_err(|e| e.to_string())?;
         }
@@ -412,9 +548,21 @@ fn import_csv(args: &[String]) -> Result<(), String> {
 
     println!("imported {} rows → {}", imported, output);
     println!("  hierarchy:  /{}/…", path_cols.join("/"));
-    println!("  dimensions: {} ({})", dim_idx.len(), dim_cols.join(", "));
+    if let Some(spec) = &topon_spec {
+        println!(
+            "  dimensions: {} ({}{}topon {} '{}' × {})",
+            user_dims,
+            dim_cols.join(", "),
+            if dim_cols.is_empty() { "" } else { " + " },
+            spec.mode_label(),
+            spec.col,
+            spec.dims
+        );
+    } else {
+        println!("  dimensions: {} ({})", dim_idx.len(), dim_cols.join(", "));
+    }
     println!("  bounds:     {:.3} .. {:.3}", bounds.0.to_f64(), bounds.1.to_f64());
-    println!("  layout:     {}", if meaning_addressed { "meaning-addressed (v3)" } else { "standard (v2)" });
+    println!("  layout:     {}", layout_label(meaning_addressed, quantized));
     if collisions > 0 {
         println!(
             "  ⚠ {} row(s) collided onto an existing key and overwrote it \
@@ -624,12 +772,15 @@ fn collect_json_dims(
 /// Pass 2: emit nodes. Objects/arrays become paths; an object's scalar
 /// members become its metadata; array scalar elements become leaf nodes
 /// (payload = the scalar); `--dim-fields` numeric members become the object
-/// node's semantic dimensions (consumed — not repeated as metadata).
+/// node's semantic dimensions (consumed — not repeated as metadata); optional
+/// `topon_spec` appends deterministic `topon` coordinates for matching fields
+/// (kept as metadata too).
 fn emit_json(
     gf: &Horon,
     path: &str,
     v: &serde_json::Value,
     dim_fields: &[&str],
+    topon_spec: Option<&ToponSpec>,
     total_dims: usize,
     nodes: &mut usize,
 ) -> Result<(), String> {
@@ -641,6 +792,7 @@ fn emit_json(
             }
             let mut dims: Vec<FixedPoint> = vec![FixedPoint::from_int(0); dim_fields.len()];
             let mut has_dims = false;
+            let mut topon_coords: Option<Vec<FixedPoint>> = None;
             for key in sorted_keys(obj) {
                 let child = &obj[key];
                 if let Some(d) = dim_fields.iter().position(|f| f == key) {
@@ -650,6 +802,33 @@ fn emit_json(
                         continue; // consumed as a dimension
                     }
                 }
+                if let Some(spec) = topon_spec {
+                    if key == &spec.col {
+                        match child {
+                            serde_json::Value::String(s) => {
+                                topon_coords = Some(spec.encode_value(s)?);
+                            }
+                            serde_json::Value::Array(arr)
+                                if matches!(spec.mode, ToponMode::Taxonomy) =>
+                            {
+                                let labels: Vec<&str> = arr
+                                    .iter()
+                                    .filter_map(|x| x.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                if !labels.is_empty() {
+                                    topon_coords = Some(
+                                        spec.encoder
+                                            .encode_labels(&labels)
+                                            .map_err(|e| e.to_string())?,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let child_path = if path == "/" {
                     format!("/{}", sanitize(key))
                 } else {
@@ -657,7 +836,15 @@ fn emit_json(
                 };
                 match child {
                     serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-                        emit_json(gf, &child_path, child, dim_fields, total_dims, nodes)?;
+                        emit_json(
+                            gf,
+                            &child_path,
+                            child,
+                            dim_fields,
+                            topon_spec,
+                            total_dims,
+                            nodes,
+                        )?;
                     }
                     serde_json::Value::Null => {}
                     scalar => {
@@ -678,7 +865,13 @@ fn emit_json(
                     }
                 }
             }
-            if has_dims && path != "/" {
+            if (has_dims || topon_coords.is_some()) && path != "/" {
+                if let Some(spec) = topon_spec {
+                    match topon_coords {
+                        Some(coords) => dims.extend(coords),
+                        None => dims.extend(std::iter::repeat_n(FixedPoint::ZERO, spec.dims)),
+                    }
+                }
                 gf.set_semantic(path, encode_dims(&dims, total_dims))
                     .map_err(|e| e.to_string())?;
             }
@@ -697,7 +890,15 @@ fn emit_json(
                 };
                 match item {
                     serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-                        emit_json(gf, &child_path, item, dim_fields, total_dims, nodes)?;
+                        emit_json(
+                            gf,
+                            &child_path,
+                            item,
+                            dim_fields,
+                            topon_spec,
+                            total_dims,
+                            nodes,
+                        )?;
                     }
                     scalar => {
                         let val = match scalar {
@@ -722,12 +923,14 @@ fn import_json(args: &[String]) -> Result<(), String> {
     let dim_fields: Vec<&str> = flag_value(args, "--dim-fields")
         .map(|v| v.split(',').map(str::trim).collect())
         .unwrap_or_default();
+    let topon_spec = parse_topon_spec(args)?;
     let meaning_addressed = has_flag(args, "--meaning-addressed");
     let quantized = has_flag(args, "--quantized");
-    if meaning_addressed && dim_fields.is_empty() {
-        return Err("--meaning-addressed requires --dim-fields".into());
+    if meaning_addressed && dim_fields.is_empty() && topon_spec.is_none() {
+        return Err("--meaning-addressed requires --dim-fields or --label-field/--domain-field/--tag-field".into());
     }
-    check_dims(dim_fields.len(), quantized)?;
+    let user_dims = dim_fields.len() + topon_spec.as_ref().map_or(0, |s| s.dims);
+    check_dims(user_dims, quantized)?;
 
     let doc = parse_document(input)?;
     if !doc.is_object() && !doc.is_array() {
@@ -742,23 +945,44 @@ fn import_json(args: &[String]) -> Result<(), String> {
             check_tq19_range(v, input)?;
         }
     }
-    let bounds = if dim_vals.is_empty() { (FixedPoint::from_int(0), FixedPoint::from_int(1)) } else { padded_bounds(&dim_vals) };
+    let numeric_bounds = (!dim_vals.is_empty()).then(|| padded_bounds(&dim_vals));
+    let bounds = merge_topon_bounds(numeric_bounds, topon_spec.is_some());
 
     if Path::new(output).exists() {
         return Err(format!("refusing to overwrite existing file: {}", output));
     }
     let gf = Horon::open_with_config(
         output,
-        build_config(dim_fields.len(), meaning_addressed, bounds, quantized),
+        build_config(user_dims, meaning_addressed, bounds, quantized),
     )
     .map_err(|e| e.to_string())?;
 
     let mut nodes = 0usize;
-    emit_json(&gf, "/", &doc, &dim_fields, USER_DIM_START + dim_fields.len(), &mut nodes)?;
+    emit_json(
+        &gf,
+        "/",
+        &doc,
+        &dim_fields,
+        topon_spec.as_ref(),
+        USER_DIM_START + user_dims,
+        &mut nodes,
+    )?;
     gf.compact().map_err(|e| e.to_string())?;
 
     println!("imported {} nodes → {}", nodes, output);
-    println!("  dimensions: {} ({})", dim_fields.len(), dim_fields.join(", "));
+    if let Some(spec) = &topon_spec {
+        println!(
+            "  dimensions: {} ({}{}topon {} '{}' × {})",
+            user_dims,
+            dim_fields.join(", "),
+            if dim_fields.is_empty() { "" } else { " + " },
+            spec.mode_label(),
+            spec.col,
+            spec.dims
+        );
+    } else {
+        println!("  dimensions: {} ({})", dim_fields.len(), dim_fields.join(", "));
+    }
     println!("  bounds:     {:.3} .. {:.3}", bounds.0.to_f64(), bounds.1.to_f64());
     println!("  layout:     {}", layout_label(meaning_addressed, quantized));
     println!("  file size:  {} bytes", std::fs::metadata(output).map(|m| m.len()).unwrap_or(0));
@@ -849,6 +1073,7 @@ struct TableInfo {
     key_cols: Vec<String>, // empty = rowid
     parent: Option<ParentLink>,
     dim_cols: Vec<String>,
+    topon_col: Option<String>,
 }
 
 fn sqlite_err<E: std::fmt::Display>(e: E) -> String {
@@ -860,6 +1085,7 @@ fn import_sqlite(args: &[String]) -> Result<(), String> {
     let output = positional(args, 1)?;
     let meaning_addressed = has_flag(args, "--meaning-addressed");
     let quantized = has_flag(args, "--quantized");
+    let topon_spec = parse_topon_spec(args)?;
 
     let parse_specs = |flag: &str| -> Result<Vec<(String, String)>, String> {
         flag_value(args, flag)
@@ -1004,7 +1230,28 @@ fn import_sqlite(args: &[String]) -> Result<(), String> {
                 return Err(format!("--dim-cols: {}.{} not found", t, c));
             }
         }
-        infos.push(TableInfo { name: t.clone(), key_cols, parent, dim_cols });
+        let topon_col = match &topon_spec {
+            Some(spec) => match spec.col.split_once('.') {
+                Some((target_table, col_name)) => {
+                    if target_table == t {
+                        if !columns.iter().any(|c| c == col_name) {
+                            return Err(format!("topon column {}.{} not found", t, col_name));
+                        }
+                        Some(col_name.to_string())
+                    } else {
+                        None
+                    }
+                }
+                None => columns.iter().find(|c| *c == &spec.col).cloned(),
+            },
+            None => None,
+        };
+        infos.push(TableInfo { name: t.clone(), key_cols, parent, dim_cols, topon_col });
+    }
+    if let Some(spec) = &topon_spec {
+        if !infos.iter().any(|i| i.topon_col.is_some()) {
+            return Err(format!("topon column '{}' not found in any imported table", spec.col));
+        }
     }
 
     // Topological order over parent links (self-references stay in place;
@@ -1052,10 +1299,12 @@ fn import_sqlite(args: &[String]) -> Result<(), String> {
         order
     };
 
-    let user_dims: usize = infos.iter().map(|t| t.dim_cols.len()).max().unwrap_or(0);
+    let max_numeric_dims: usize = infos.iter().map(|t| t.dim_cols.len()).max().unwrap_or(0);
+    let topon_dims = topon_spec.as_ref().map_or(0, |s| s.dims);
+    let user_dims = max_numeric_dims + topon_dims;
     check_dims(user_dims, quantized)?;
     if meaning_addressed && user_dims == 0 {
-        return Err("--meaning-addressed requires --dim-cols".into());
+        return Err("--meaning-addressed requires --dim-cols or --label-col/--domain-col/--tag-col".into());
     }
 
     // Read every table's rows once (buffered — this importer is not
@@ -1129,7 +1378,8 @@ fn import_sqlite(args: &[String]) -> Result<(), String> {
         all_rows.push(rows_out);
     }
 
-    let bounds = if dim_vals.is_empty() { (FixedPoint::from_int(0), FixedPoint::from_int(1)) } else { padded_bounds(&dim_vals) };
+    let numeric_bounds = (!dim_vals.is_empty()).then(|| padded_bounds(&dim_vals));
+    let bounds = merge_topon_bounds(numeric_bounds, topon_spec.is_some());
     if Path::new(output).exists() {
         return Err(format!("refusing to overwrite existing file: {}", output));
     }
@@ -1197,17 +1447,27 @@ fn import_sqlite(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        if !info.dim_cols.is_empty() {
-            let vals: Vec<FixedPoint> = info
-                .dim_cols
-                .iter()
-                .map(|c| {
+        if !info.dim_cols.is_empty() || info.topon_col.is_some() {
+            let mut vals: Vec<FixedPoint> = Vec::with_capacity(user_dims);
+            for c in &info.dim_cols {
+                vals.push(
                     get(c)
                         .and_then(Cell::as_fixed)
                         .and_then(Result::ok)
-                        .unwrap_or(FixedPoint::ZERO)
-                })
-                .collect();
+                        .unwrap_or(FixedPoint::ZERO),
+                );
+            }
+            vals.resize(max_numeric_dims, FixedPoint::ZERO);
+            if let Some(spec) = &topon_spec {
+                let raw = info
+                    .topon_col
+                    .as_deref()
+                    .and_then(|c| get(c).and_then(Cell::key_str));
+                match raw {
+                    Some(s) => vals.extend(spec.encode_value(&s)?),
+                    None => vals.extend(std::iter::repeat_n(FixedPoint::ZERO, spec.dims)),
+                }
+            }
             gf.set_semantic(&path, encode_dims(&vals, USER_DIM_START + user_dims))
                 .map_err(|e| e.to_string())?;
         }
@@ -1313,7 +1573,17 @@ fn import_sqlite(args: &[String]) -> Result<(), String> {
             .unwrap_or_default();
         println!("  table {}{}", info.name, parent);
     }
-    println!("  dimensions: {} (per-table --dim-cols; unset dims are 0)", user_dims);
+    if let Some(spec) = &topon_spec {
+        println!(
+            "  dimensions: {} (per-table --dim-cols + topon {} '{}' × {})",
+            user_dims,
+            spec.mode_label(),
+            spec.col,
+            spec.dims
+        );
+    } else {
+        println!("  dimensions: {} (per-table --dim-cols; unset dims are 0)", user_dims);
+    }
     println!("  bounds:     {:.3} .. {:.3}", bounds.0.to_f64(), bounds.1.to_f64());
     println!("  layout:     {}", layout_label(meaning_addressed, quantized));
     if orphans > 0 {
@@ -1561,6 +1831,36 @@ fn query(args: &[String]) -> Result<(), String> {
         println!("  {:>10.4}  {}  {}", dist, nkey, extras.join("  "));
     }
     Ok(())
+}
+
+fn pull(args: &[String]) -> Result<(), String> {
+    let url = positional(args, 0)?;
+    let local = positional(args, 1)?;
+    let watch_secs: Option<u64> = flag_value(args, "--watch")
+        .map(|v| {
+            v.parse::<u64>()
+                .map_err(|_| format!("--watch must be a non-negative integer of seconds, got '{}'", v))
+        })
+        .transpose()?;
+
+    let mut puller = horon::HoronPuller::new(url, local);
+    loop {
+        match puller.pull_once().map_err(|e| e.to_string())? {
+            horon::PullOutcome::UpToDate { bytes } => {
+                println!("up-to-date: {} ({} bytes)", local, bytes);
+            }
+            horon::PullOutcome::Appended { added_bytes, total_bytes } => {
+                println!("appended +{} bytes → {} ({} bytes total)", added_bytes, local, total_bytes);
+            }
+            horon::PullOutcome::FullSync { total_bytes, reason } => {
+                println!("full sync ({:?}) → {} ({} bytes)", reason, local, total_bytes);
+            }
+        }
+        match watch_secs {
+            Some(secs) => std::thread::sleep(std::time::Duration::from_secs(secs.max(1))),
+            None => return Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]

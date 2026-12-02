@@ -446,7 +446,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "horon"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "crc32fast",
  "criterion",
@@ -460,12 +460,13 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tempfile",
+ "topon",
  "zstd",
 ]
 
 [[package]]
 name = "horon-engine"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dashmap",
  "g_math",
@@ -972,6 +973,15 @@ checksum = "be4d6b5f19ff7664e8c98d03e2139cb510db9b0a60b55f8e8709b689d939b6bc"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "topon"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db323422ad492301f1a7642a34afc4b7993aa4ecef2422d936732bc82465b9ab"
+dependencies = [
+ "g_math",
 ]
 
 [[package]]

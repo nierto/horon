@@ -46,7 +46,10 @@ pub mod file;
 pub mod hilbert;
 pub mod history;
 pub mod partial;
+pub mod pull;
 pub mod quant;
+#[cfg(feature = "topon")]
+pub mod labeled;
 
 // Re-exports
 pub use error::{HoronError, HoronResult};
@@ -62,4 +65,10 @@ pub use file::{
 };
 pub use history::{DeltaKind, EpochInfo, HoronHistory, HoronStateView, KeyDelta, StateNode};
 pub use quant::SemLayout;
+pub use pull::{
+    FullSyncReason, GetResponse, HeadResponse, HoronPuller, HttpRangeTransport, PullOutcome,
+    StdHttpTransport,
+};
 pub use wal::{WalEntry, WalPayload};
+#[cfg(feature = "topon")]
+pub use labeled::{hyperboloid_to_poincare, LabelEncoder, MAX_LABEL_DEPTH};

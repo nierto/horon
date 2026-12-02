@@ -1,6 +1,6 @@
 [package]
 name = "horon"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2021"
 description = "Horon - deterministic hierarchical data store in a single .htt file, with WAL durability, compression, and geometric access control"
 authors = ["Niels Erik Toren"]
@@ -27,7 +27,7 @@ include = [
 [dependencies]
 # Core data structure (path dep until horon-engine publishes; the version
 # field is what crates.io resolves after `cargo publish`)
-horon-engine = { path = "../horon-engine", version = "0.10.0" }
+horon-engine = { path = "../horon-engine", version = "0.11.0" }
 
 # Fixed-point arithmetic
 g_math = "0.7.7"
@@ -49,6 +49,10 @@ memmap2 = "0.9"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Optional deterministic label-to-coordinate encoding (F27 / F38).
+# `default-features = false` keeps topon `#![no_std]` + `alloc` with zero floats.
+topon = { version = "0.4", default-features = false, optional = true }
+
 # CSV parsing for the `htt` import CLI (feature-gated)
 csv = { version = "1.3", optional = true }
 
@@ -60,8 +64,10 @@ serde_yaml = { version = "0.9", optional = true }
 rusqlite = { version = "0.32", optional = true, features = ["bundled"] }
 
 [features]
-# Enables the `htt` command-line tool (import pipelines, inspect, query)
-import = ["dep:csv", "dep:serde_json", "dep:serde_yaml", "dep:rusqlite"]
+# Enables deterministic label-to-coordinate encoding (`set_semantic_labeled`)
+topon = ["dep:topon"]
+# Enables the `htt` command-line tool (import pipelines, inspect, query, pull)
+import = ["dep:csv", "dep:serde_json", "dep:serde_yaml", "dep:rusqlite", "topon"]
 
 [[bin]]
 name = "htt"
