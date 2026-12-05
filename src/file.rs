@@ -2365,6 +2365,13 @@ impl HoronCore {
         Ok(self.retain_readable(outliers, |o| o.key.as_str()))
     }
 
+    /// Returns `true` when `key` is an auto-created empty directory placeholder
+    /// (implicit root `"/"` or an automatically materialized parent path with
+    /// `content_type == "application/x-directory"` and zero payload bytes).
+    pub fn is_auto_directory(&self, key: &str) -> bool {
+        self.store().is_auto_directory(key)
+    }
+
     /// Find the `k` nearest embedded nodes within the subtree rooted at `prefix`.
     /// Lock-free. When GACL is active, inaccessible nodes are filtered out.
     pub fn nearest_in_subtree(

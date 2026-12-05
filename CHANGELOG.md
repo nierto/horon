@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.18.1 - 2026-12-05
+
+### Changed
+
+- **horon-engine 0.11.0 → 0.11.1:** Inherits epoch-cached `O(log N_sub)`
+  indexed `Store::nearest_in_subtree` for non-root subtrees,
+  `MetricVpTree::knn_filtered`, and `Store::is_auto_directory`. Zero `.htt`
+  format break — all golden determinism CRCs and conformance corpus files stay
+  byte-identical.
+
+### Added
+
+- **`Horon::is_auto_directory`:** Passthrough helper distinguishing implicit
+  auto-created empty directory placeholders (`"/"` and auto-materialized parent
+  paths) from user-written nodes.
+
 ## 0.18.0 - 2026-12-02
 
 ### Changed
