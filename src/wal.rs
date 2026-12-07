@@ -61,6 +61,41 @@ pub enum WalPayload {
     },
 }
 
+/// Detailed outcome of reading a single uncompressed WAL entry.
+///
+/// Distinguishes clean EOF from truncated entries, CRC mismatches after a
+/// complete frame, and structural format errors so the scanner can separate
+/// genuine crash-truncated tails at EOF from mid-WAL corruption.
+pub(crate) enum WalReadStatus {
+    /// Clean EOF at the exact start of the next entry (0 bytes remaining).
+    CleanEof,
+    /// Complete entry decoded and verified by CRC32.
+    Valid(WalEntry),
+    /// Complete entry frame including 4-byte CRC was read, but the CRC did not match.
+    BadCrc { seq: u32 },
+    /// Stream ended mid-entry before all declared fields/CRC could be read.
+    Truncated,
+    /// Structural/format error inside the entry (unknown op, bad UTF-8, invalid length).
+    Invalid(HoronError),
+}
+
+/// Detailed outcome of reading a single compressed WAL block.
+pub(crate) enum WalBlockReadStatus {
+    /// Clean EOF at the exact start of the next block (0 bytes remaining).
+    CleanEof,
+    /// Block header, compressed payload, and decompression all succeeded.
+    Valid { decompressed: Vec<u8>, entry_count: u16 },
+    /// Block header + full `compressed_len` bytes were read, but decompression failed.
+    DecompressFailed { error: HoronError },
+    /// Stream ended mid-header or mid-payload before `compressed_len` bytes arrived.
+    Truncated,
+    /// Header declared an impossible `entry_count` or `compressed_len`.
+    InvalidHeader,
+}
+
+/// Small-payload floor for a single compressed WAL block (512 KiB).
+const WAL_BLOCK_DECOMPRESS_FLOOR: usize = 512 * 1024;
+
 impl WalEntry {
     /// Serialize this entry to bytes (excluding the trailing CRC).
     ///
@@ -263,59 +298,103 @@ impl WalEntry {
         r: &mut R,
         layout: &SemLayout,
     ) -> HoronResult<Option<Self>> {
+        match Self::read_from_detailed(r, layout) {
+            WalReadStatus::CleanEof | WalReadStatus::BadCrc { .. } => Ok(None),
+            WalReadStatus::Valid(e) => Ok(Some(e)),
+            WalReadStatus::Truncated => Err(HoronError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated WAL entry",
+            ))),
+            WalReadStatus::Invalid(e) => Err(e),
+        }
+    }
+
+    /// Detailed entry reader used by WAL recovery to distinguish clean EOF,
+    /// truncated tail bytes, mid-WAL CRC mismatches, and format corruption.
+    pub(crate) fn read_from_detailed<R: Read>(
+        r: &mut R,
+        layout: &SemLayout,
+    ) -> WalReadStatus {
         let mut buf2 = [0u8; 2];
         let mut buf4 = [0u8; 4];
 
-        // We need to buffer the body for CRC verification
-        // Read seq
-        if r.read_exact(&mut buf4).is_err() {
-            return Ok(None); // EOF — no more entries
+        // Read first byte of seq to distinguish clean EOF (0 bytes) from a
+        // truncated 1..3-byte tail.
+        let mut first = [0u8; 1];
+        match r.read(&mut first) {
+            Ok(0) => return WalReadStatus::CleanEof,
+            Ok(_) => {}
+            Err(e) => return WalReadStatus::Invalid(HoronError::Io(e)),
         }
+        buf4[0] = first[0];
+        if let Err(e) = r.read_exact(&mut buf4[1..]) {
+            return if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                WalReadStatus::Truncated
+            } else {
+                WalReadStatus::Invalid(HoronError::Io(e))
+            };
+        }
+
         let mut body = Vec::new();
         body.extend_from_slice(&buf4);
         let seq = u32::from_le_bytes(buf4);
 
         // op
         let mut op_buf = [0u8; 1];
-        r.read_exact(&mut op_buf)?;
+        if let Err(e) = r.read_exact(&mut op_buf) {
+            return classify_io_err(e);
+        }
         body.push(op_buf[0]);
         let op = op_buf[0];
 
         // key
-        r.read_exact(&mut buf2)?;
+        if let Err(e) = r.read_exact(&mut buf2) {
+            return classify_io_err(e);
+        }
         body.extend_from_slice(&buf2);
         let key_len = u16::from_le_bytes(buf2) as usize;
-        let mut key_buf = vec![0u8; key_len];
-        r.read_exact(&mut key_buf)?;
+        let key_buf = match crate::format::read_bounded_vec(r, key_len, "WAL key") {
+            Ok(b) => b,
+            Err(e) => return classify_horon_err(e),
+        };
         body.extend_from_slice(&key_buf);
-        let key = String::from_utf8(key_buf)
-            .map_err(|e| HoronError::InvalidFormat(format!("invalid UTF-8 key: {}", e)))?;
+        let key = match String::from_utf8(key_buf) {
+            Ok(k) => k,
+            Err(e) => {
+                return WalReadStatus::Invalid(HoronError::InvalidFormat(format!(
+                    "invalid UTF-8 key: {}",
+                    e
+                )))
+            }
+        };
 
         // Op-specific body reading (accumulates into body for CRC)
         let payload = match op {
-            OP_INSERT => {
-                let entry = read_insert_body(r, &mut body, layout)?;
-                WalPayload::Insert(entry)
-            }
-            OP_UPDATE => {
-                let (data, metadata) = read_update_body(r, &mut body)?;
-                WalPayload::Update { data, metadata }
-            }
-            OP_DELETE => {
-                WalPayload::Delete
-            }
-            OP_SET_META => {
-                let (mk, mv) = read_meta_body(r, &mut body)?;
-                WalPayload::SetMeta { meta_key: mk, meta_value: mv }
-            }
+            OP_INSERT => match read_insert_body(r, &mut body, layout) {
+                Ok(entry) => WalPayload::Insert(entry),
+                Err(e) => return classify_horon_err(e),
+            },
+            OP_UPDATE => match read_update_body(r, &mut body) {
+                Ok((data, metadata)) => WalPayload::Update { data, metadata },
+                Err(e) => return classify_horon_err(e),
+            },
+            OP_DELETE => WalPayload::Delete,
+            OP_SET_META => match read_meta_body(r, &mut body) {
+                Ok((mk, mv)) => WalPayload::SetMeta { meta_key: mk, meta_value: mv },
+                Err(e) => return classify_horon_err(e),
+            },
             OP_SET_SEMANTIC => {
-                // The CRC covers the on-disk bytes; the payload is decoded
-                // to full width afterwards.
-                let mut disk = vec![0u8; layout.disk_bytes()];
-                r.read_exact(&mut disk)?;
+                let disk_bytes = layout.disk_bytes();
+                let disk = match crate::format::read_bounded_vec(r, disk_bytes, "WAL semantic") {
+                    Ok(d) => d,
+                    Err(e) => return classify_horon_err(e),
+                };
                 body.extend_from_slice(&disk);
                 let coords = if layout.quantized {
-                    layout.decode_tail(&disk)?
+                    match layout.decode_tail(&disk) {
+                        Ok(c) => c,
+                        Err(e) => return WalReadStatus::Invalid(e),
+                    }
                 } else {
                     disk
                 };
@@ -323,32 +402,58 @@ impl WalEntry {
             }
             OP_EPOCH => {
                 let mut buf8 = [0u8; 8];
-                r.read_exact(&mut buf8)?;
+                if let Err(e) = r.read_exact(&mut buf8) {
+                    return classify_io_err(e);
+                }
                 body.extend_from_slice(&buf8);
                 let epoch_id = u64::from_le_bytes(buf8);
                 let mut flag_buf = [0u8; 1];
-                r.read_exact(&mut flag_buf)?;
+                if let Err(e) = r.read_exact(&mut flag_buf) {
+                    return classify_io_err(e);
+                }
                 body.push(flag_buf[0]);
                 WalPayload::Epoch { epoch_id, flags: flag_buf[0] }
             }
             _ => {
-                return Err(HoronError::InvalidFormat(
-                    format!("unknown WAL op code: 0x{:02X}", op)
-                ));
+                return WalReadStatus::Invalid(HoronError::InvalidFormat(format!(
+                    "unknown WAL op code: 0x{:02X}",
+                    op
+                )));
             }
         };
 
         // Read and verify CRC
-        r.read_exact(&mut buf4)?;
+        if let Err(e) = r.read_exact(&mut buf4) {
+            return classify_io_err(e);
+        }
         let stored_crc = u32::from_le_bytes(buf4);
         let computed_crc = crc32fast::hash(&body);
 
         if stored_crc != computed_crc {
-            // Partial write detected — truncation point
-            return Ok(None);
+            return WalReadStatus::BadCrc { seq };
         }
 
-        Ok(Some(WalEntry { seq, op, key, payload }))
+        WalReadStatus::Valid(WalEntry { seq, op, key, payload })
+    }
+}
+
+fn classify_io_err(e: std::io::Error) -> WalReadStatus {
+    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+        WalReadStatus::Truncated
+    } else {
+        WalReadStatus::Invalid(HoronError::Io(e))
+    }
+}
+
+fn classify_horon_err(e: HoronError) -> WalReadStatus {
+    match &e {
+        HoronError::Io(io_e) if io_e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            WalReadStatus::Truncated
+        }
+        HoronError::InvalidFormat(msg) if msg.starts_with("truncated ") => {
+            WalReadStatus::Truncated
+        }
+        _ => WalReadStatus::Invalid(e),
     }
 }
 
@@ -378,20 +483,18 @@ fn read_insert_body<R: Read>(
     r.read_exact(&mut buf2)?;
     body.extend_from_slice(&buf2);
     let meta_count = u16::from_le_bytes(buf2) as usize;
-    let mut metadata = Vec::with_capacity(meta_count);
+    let mut metadata = Vec::with_capacity(meta_count.min(64));
     for _ in 0..meta_count {
         r.read_exact(&mut buf2)?;
         body.extend_from_slice(&buf2);
         let mk_len = u16::from_le_bytes(buf2) as usize;
-        let mut mk_buf = vec![0u8; mk_len];
-        r.read_exact(&mut mk_buf)?;
+        let mk_buf = crate::format::read_bounded_vec(r, mk_len, "WAL meta key")?;
         body.extend_from_slice(&mk_buf);
 
         r.read_exact(&mut buf2)?;
         body.extend_from_slice(&buf2);
         let mv_len = u16::from_le_bytes(buf2) as usize;
-        let mut mv_buf = vec![0u8; mv_len];
-        r.read_exact(&mut mv_buf)?;
+        let mv_buf = crate::format::read_bounded_vec(r, mv_len, "WAL meta value")?;
         body.extend_from_slice(&mv_buf);
 
         let mk = String::from_utf8(mk_buf)
@@ -403,14 +506,17 @@ fn read_insert_body<R: Read>(
 
     // semantic coords (CRC over disk bytes; payload decoded to full width)
     let disk_bytes = layout.disk_bytes();
-    let mut semantic_coords = vec![0u8; disk_bytes];
-    if disk_bytes > 0 {
-        r.read_exact(&mut semantic_coords)?;
-        body.extend_from_slice(&semantic_coords);
+    let semantic_coords = if disk_bytes > 0 {
+        let disk = crate::format::read_bounded_vec(r, disk_bytes, "WAL semantic")?;
+        body.extend_from_slice(&disk);
         if layout.quantized {
-            semantic_coords = layout.decode_tail(&semantic_coords)?;
+            layout.decode_tail(&disk)?
+        } else {
+            disk
         }
-    }
+    } else {
+        Vec::new()
+    };
 
     Ok(NodeEntry {
         key: String::new(), // key already parsed by caller
@@ -445,20 +551,18 @@ fn read_update_body<R: Read>(
     r.read_exact(&mut buf2)?;
     body.extend_from_slice(&buf2);
     let meta_count = u16::from_le_bytes(buf2) as usize;
-    let mut metadata = Vec::with_capacity(meta_count);
+    let mut metadata = Vec::with_capacity(meta_count.min(64));
     for _ in 0..meta_count {
         r.read_exact(&mut buf2)?;
         body.extend_from_slice(&buf2);
         let mk_len = u16::from_le_bytes(buf2) as usize;
-        let mut mk_buf = vec![0u8; mk_len];
-        r.read_exact(&mut mk_buf)?;
+        let mk_buf = crate::format::read_bounded_vec(r, mk_len, "WAL update meta key")?;
         body.extend_from_slice(&mk_buf);
 
         r.read_exact(&mut buf2)?;
         body.extend_from_slice(&buf2);
         let mv_len = u16::from_le_bytes(buf2) as usize;
-        let mut mv_buf = vec![0u8; mv_len];
-        r.read_exact(&mut mv_buf)?;
+        let mv_buf = crate::format::read_bounded_vec(r, mv_len, "WAL update meta value")?;
         body.extend_from_slice(&mv_buf);
 
         let mk = String::from_utf8(mk_buf)
@@ -481,15 +585,13 @@ fn read_meta_body<R: Read>(
     r.read_exact(&mut buf2)?;
     body.extend_from_slice(&buf2);
     let mk_len = u16::from_le_bytes(buf2) as usize;
-    let mut mk_buf = vec![0u8; mk_len];
-    r.read_exact(&mut mk_buf)?;
+    let mk_buf = crate::format::read_bounded_vec(r, mk_len, "WAL meta key")?;
     body.extend_from_slice(&mk_buf);
 
     r.read_exact(&mut buf2)?;
     body.extend_from_slice(&buf2);
     let mv_len = u16::from_le_bytes(buf2) as usize;
-    let mut mv_buf = vec![0u8; mv_len];
-    r.read_exact(&mut mv_buf)?;
+    let mv_buf = crate::format::read_bounded_vec(r, mv_len, "WAL meta value")?;
     body.extend_from_slice(&mv_buf);
 
     let mk = String::from_utf8(mk_buf)
@@ -525,37 +627,67 @@ pub fn read_wal_block<R: Read>(
     r: &mut R,
     algo: u8,
 ) -> HoronResult<Option<(Vec<u8>, u16)>> {
-    // Read block_entry_count (u16)
-    let mut buf2 = [0u8; 2];
-    if r.read_exact(&mut buf2).is_err() {
-        return Ok(None); // clean EOF
+    match read_wal_block_detailed(r, algo) {
+        WalBlockReadStatus::Valid { decompressed, entry_count } => {
+            Ok(Some((decompressed, entry_count)))
+        }
+        WalBlockReadStatus::CleanEof
+        | WalBlockReadStatus::Truncated
+        | WalBlockReadStatus::InvalidHeader => Ok(None),
+        WalBlockReadStatus::DecompressFailed { error } => Err(error),
     }
-    let entry_count = u16::from_le_bytes(buf2);
+}
+
+/// Detailed compressed WAL block reader distinguishing clean EOF, truncation,
+/// invalid headers, and decompression errors on complete frames.
+pub(crate) fn read_wal_block_detailed<R: Read>(
+    r: &mut R,
+    algo: u8,
+) -> WalBlockReadStatus {
+    // Read first byte to distinguish clean EOF (0 bytes) from 1-byte truncation.
+    let mut first = [0u8; 1];
+    match r.read(&mut first) {
+        Ok(0) => return WalBlockReadStatus::CleanEof,
+        Ok(_) => {}
+        Err(e) => return WalBlockReadStatus::DecompressFailed { error: HoronError::Io(e) },
+    }
+    let mut second = [0u8; 1];
+    if r.read_exact(&mut second).is_err() {
+        return WalBlockReadStatus::Truncated;
+    }
+    let entry_count = u16::from_le_bytes([first[0], second[0]]);
 
     if entry_count == 0 || entry_count > WAL_BLOCK_SIZE as u16 {
-        return Ok(None); // invalid block header — treat as truncation
+        return WalBlockReadStatus::InvalidHeader;
     }
 
     // Read compressed_len (u32)
     let mut buf4 = [0u8; 4];
     if r.read_exact(&mut buf4).is_err() {
-        return Ok(None); // truncated block header
+        return WalBlockReadStatus::Truncated;
     }
     let compressed_len = u32::from_le_bytes(buf4) as usize;
 
     if compressed_len == 0 || compressed_len > MAX_BLOCK_DECOMPRESSED {
-        return Ok(None); // invalid or absurd size
+        return WalBlockReadStatus::InvalidHeader;
     }
 
     // Read compressed data (allocation bounded by bytes actually present)
     let compressed = match crate::format::read_bounded_vec(r, compressed_len, "WAL block") {
         Ok(c) => c,
-        Err(_) => return Ok(None), // truncated compressed data
+        Err(_) => return WalBlockReadStatus::Truncated,
     };
 
-    // Decompress
-    let decompressed = crate::compression::decompress(&compressed, algo, MAX_BLOCK_DECOMPRESSED)?;
-    Ok(Some((decompressed, entry_count)))
+    // Decompress with tight per-block floor to defeat zstd bombs.
+    match crate::compression::decompress_bounded(
+        &compressed,
+        algo,
+        MAX_BLOCK_DECOMPRESSED,
+        WAL_BLOCK_DECOMPRESS_FLOOR,
+    ) {
+        Ok(decompressed) => WalBlockReadStatus::Valid { decompressed, entry_count },
+        Err(error) => WalBlockReadStatus::DecompressFailed { error },
+    }
 }
 
 /// Write WAL section header.

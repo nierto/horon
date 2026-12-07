@@ -136,8 +136,7 @@ impl NodeEntry {
 
         r.read_exact(&mut buf2)?;
         let key_len = u16::from_le_bytes(buf2) as usize;
-        let mut key_buf = vec![0u8; key_len];
-        r.read_exact(&mut key_buf)?;
+        let key_buf = crate::format::read_bounded_vec(r, key_len, "entry key")?;
         let key = String::from_utf8(key_buf)
             .map_err(|e| HoronError::InvalidFormat(format!("invalid UTF-8 key: {}", e)))?;
 
@@ -155,19 +154,17 @@ impl NodeEntry {
         // metadata
         r.read_exact(&mut buf2)?;
         let meta_count = u16::from_le_bytes(buf2) as usize;
-        let mut metadata = Vec::with_capacity(meta_count);
+        let mut metadata = Vec::with_capacity(meta_count.min(64));
         for _ in 0..meta_count {
             r.read_exact(&mut buf2)?;
             let mk_len = u16::from_le_bytes(buf2) as usize;
-            let mut mk_buf = vec![0u8; mk_len];
-            r.read_exact(&mut mk_buf)?;
+            let mk_buf = crate::format::read_bounded_vec(r, mk_len, "entry meta key")?;
             let mk = String::from_utf8(mk_buf)
                 .map_err(|e| HoronError::InvalidFormat(format!("invalid UTF-8 meta key: {}", e)))?;
 
             r.read_exact(&mut buf2)?;
             let mv_len = u16::from_le_bytes(buf2) as usize;
-            let mut mv_buf = vec![0u8; mv_len];
-            r.read_exact(&mut mv_buf)?;
+            let mv_buf = crate::format::read_bounded_vec(r, mv_len, "entry meta value")?;
             let mv = String::from_utf8(mv_buf)
                 .map_err(|e| HoronError::InvalidFormat(format!("invalid UTF-8 meta value: {}", e)))?;
 
@@ -302,6 +299,12 @@ pub fn read_snapshot<R: Read>(
     }
 
     if snap_node_count == 0 {
+        if snap_byte_len != 0 {
+            return Err(HoronError::InvalidFormat(format!(
+                "empty snapshot declared non-zero byte length {}",
+                snap_byte_len
+            )));
+        }
         if with_crc {
             r.read_exact(&mut buf4)?;
             let stored = u32::from_le_bytes(buf4);
@@ -363,7 +366,7 @@ pub fn read_snapshot<R: Read>(
     }
 
     let mut cursor = Cursor::new(&raw_data);
-    let mut entries = Vec::with_capacity(snap_node_count.min(1_000_000));
+    let mut entries = Vec::with_capacity(snap_node_count.min(4096));
     for _ in 0..snap_node_count {
         entries.push(NodeEntry::read_from(&mut cursor, layout)?);
     }

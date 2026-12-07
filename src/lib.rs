@@ -66,8 +66,9 @@ pub use file::{
 pub use history::{DeltaKind, EpochInfo, HoronHistory, HoronStateView, KeyDelta, StateNode};
 pub use quant::SemLayout;
 pub use pull::{
-    FullSyncReason, GetResponse, HeadResponse, HoronPuller, HttpRangeTransport, PullOutcome,
-    StdHttpTransport,
+    sign_full_hmac_sha256, sign_tail_hmac_sha256, FullSyncReason, GetResponse, HeadResponse,
+    HmacSha256Verifier, HoronPuller, HttpRangeTransport, PullOutcome, ReplicaVerifier,
+    StdHttpTransport, DEFAULT_MAX_HTTP_BODY_BYTES,
 };
 pub use wal::{WalEntry, WalPayload};
 #[cfg(feature = "topon")]

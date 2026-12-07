@@ -93,8 +93,15 @@ impl SnapView {
                 "snapshot region exceeds file length".to_string(),
             ))?;
 
-        let mut entries = Vec::with_capacity(node_count.min(1_000_000));
-        let mut by_key = HashMap::with_capacity(node_count.min(1_000_000));
+        if node_count == 0 && raw_len != 0 {
+            return Err(HoronError::InvalidFormat(format!(
+                "empty snapshot declared non-zero byte length {}",
+                raw_len
+            )));
+        }
+
+        let mut entries = Vec::with_capacity(node_count.min(4096));
+        let mut by_key = HashMap::with_capacity(node_count.min(4096));
         let mut pos = 0usize;
 
         for _ in 0..node_count {

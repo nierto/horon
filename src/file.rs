@@ -320,6 +320,8 @@ struct PartialState {
 struct WalWriter {
     file: File,
     next_seq: u32,
+    /// Sequence number of the first entry in the current WAL section.
+    wal_base_seq: u32,
     /// Number of entries flushed to disk since last compaction.
     entry_count: u32,
     /// Byte offset where WAL entry data starts (after the 8-byte WAL header).
@@ -340,35 +342,119 @@ struct WalWriter {
     /// Entries pending flush, retained for subscriber fan-out. Only
     /// populated while subscribers exist (no overhead otherwise).
     pending_entries: Vec<WalEntry>,
+    /// Entries already flushed to disk during the current call, waiting for
+    /// in-memory application to succeed before delivery to subscribers.
+    ready_to_deliver: Vec<WalEntry>,
     /// Live WAL subscribers. Entries are delivered AFTER fsync — a replica
     /// never runs ahead of the primary's durability. Dropped receivers are
     /// pruned on the next flush.
     subscribers: Vec<std::sync::mpsc::Sender<WalEntry>>,
 }
 
+/// Snapshot of `WalWriter` + on-disk end offset used to roll back a WAL append
+/// if the subsequent in-memory `Store` apply fails (e.g. depth limit exceeded).
+#[derive(Clone, Copy)]
+struct WalCheckpoint {
+    file_pos: u64,
+    entry_count: u32,
+    next_seq: u32,
+    pending_serialized_len: usize,
+    pending_entries_len: usize,
+    ready_to_deliver_len: usize,
+    pending_count: u32,
+}
+
 impl WalWriter {
-    /// Append a WAL entry. Flushes to disk when batch conditions are met.
+    /// Capture current on-disk and in-memory WAL state before a batch append.
+    fn checkpoint(&mut self) -> HoronResult<WalCheckpoint> {
+        let file_pos = self.file.seek(SeekFrom::End(0))?;
+        Ok(WalCheckpoint {
+            file_pos,
+            entry_count: self.entry_count,
+            next_seq: self.next_seq,
+            pending_serialized_len: self.pending_serialized.len(),
+            pending_entries_len: self.pending_entries.len(),
+            ready_to_deliver_len: self.ready_to_deliver.len(),
+            pending_count: self.pending_count,
+        })
+    }
+
+    /// Roll back both on-disk bytes/header and in-memory WAL state to `cp`.
+    fn rollback_to(&mut self, cp: WalCheckpoint) {
+        let _ = self.file.set_len(cp.file_pos);
+        if self.entry_count != cp.entry_count {
+            if self
+                .file
+                .seek(SeekFrom::Start(self.wal_data_offset - WAL_HEADER_SIZE as u64))
+                .is_ok()
+            {
+                let _ = wal::write_wal_header(&mut self.file, cp.entry_count, self.wal_base_seq);
+            }
+        }
+        let _ = self.file.seek(SeekFrom::Start(cp.file_pos));
+        if self.durability != DurabilityMode::Relaxed {
+            let _ = self.file.sync_data();
+        }
+        self.entry_count = cp.entry_count;
+        self.next_seq = cp.next_seq;
+        self.pending_serialized.truncate(cp.pending_serialized_len);
+        self.pending_entries.truncate(cp.pending_entries_len);
+        self.ready_to_deliver.truncate(cp.ready_to_deliver_len);
+        self.pending_count = cp.pending_count;
+    }
+
+    /// Append a single WAL entry and deliver to subscribers if flushed.
     fn append(&mut self, entry: &WalEntry) -> HoronResult<()> {
-        // The on-disk sequence number is a u32. Fail loudly before it would
-        // wrap: a wrapped seq (back to 0) silently breaks the monotonic-order
-        // assumption that the compaction fence and WAL replication both rely
-        // on. At this ceiling the file must be rebuilt (copy its logical state
-        // into a fresh file) to reset the sequence. Reaching it takes ~4
-        // billion writes between compactions' seq continuity.
-        if self.next_seq == u32::MAX {
-            return Err(HoronError::InvalidOperation(
-                "WAL sequence space exhausted (u32 seq at its maximum); \
-                 rebuild the file to reset the sequence".to_string(),
-            ));
+        self.append_batch_deferred(std::slice::from_ref(entry))?;
+        self.deliver_subscribers();
+        Ok(())
+    }
+
+    /// Atomically serialize, buffer, and (when flush conditions hold) durably
+    /// write `entries` to disk. On any serialization or I/O error (e.g. EFBIG,
+    /// ENOSPC, EIO), truncates any partial bytes written to disk and restores
+    /// `WalWriter` state cleanly so subsequent writes never land behind a torn
+    /// tail. Call [`Self::deliver_subscribers`] once the in-memory mutation has
+    /// also succeeded.
+    fn append_batch_deferred(&mut self, entries: &[WalEntry]) -> HoronResult<()> {
+        if entries.is_empty() {
+            return Ok(());
         }
-        let mut buf = Vec::new();
-        entry.write_to(&mut buf, &self.layout)?;
-        self.pending_serialized.push(buf);
+        let count_u32 = u32::try_from(entries.len()).map_err(|_| {
+            HoronError::InvalidOperation("WAL batch size exceeds u32 maximum".to_string())
+        })?;
+        // The on-disk sequence number is a u32. Fail loudly before any entry
+        // would use or wrap past u32::MAX.
+        match self.next_seq.checked_add(count_u32) {
+            Some(end_seq) if end_seq <= u32::MAX && self.next_seq < u32::MAX => {}
+            _ => {
+                return Err(HoronError::InvalidOperation(
+                    "WAL sequence space exhausted (u32 seq at its maximum); \
+                     rebuild the file to reset the sequence"
+                        .to_string(),
+                ));
+            }
+        }
+
+        // Pre-serialize every entry before mutating WalWriter state or disk.
+        let mut serialized = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut buf = Vec::new();
+            entry.write_to(&mut buf, &self.layout)?;
+            serialized.push(buf);
+        }
+
+        let prev_pending_len = self.pending_serialized.len();
+        let prev_entries_len = self.pending_entries.len();
+        let prev_pending_count = self.pending_count;
+        let prev_next_seq = self.next_seq;
+
+        self.pending_serialized.extend(serialized);
         if !self.subscribers.is_empty() {
-            self.pending_entries.push(entry.clone());
+            self.pending_entries.extend(entries.iter().cloned());
         }
-        self.pending_count += 1;
-        self.next_seq += 1;
+        self.pending_count = self.pending_count.saturating_add(count_u32);
+        self.next_seq += count_u32;
 
         // Fsync mode overrides batching: every append is flushed and synced
         // immediately, regardless of batch size or interval configuration.
@@ -379,63 +465,116 @@ impl WalWriter {
                 && self.last_flush.elapsed() >= self.flush_interval);
 
         if should_flush {
-            self.flush_pending()?;
+            if let Err(e) = self.flush_pending_deferred() {
+                // flush_pending_deferred already truncated disk back to start_pos.
+                // Remove only the entries added by THIS call so previously
+                // accepted buffered entries (if any) stay intact and this
+                // failed write leaves zero residue.
+                self.pending_serialized.truncate(prev_pending_len);
+                self.pending_entries.truncate(prev_entries_len);
+                self.pending_count = prev_pending_count;
+                self.next_seq = prev_next_seq;
+                return Err(e);
+            }
         }
 
         Ok(())
     }
 
-    /// Flush all pending entries to disk and update the on-disk WAL header.
+    /// Deliver flushed entries to live WAL subscribers.
+    fn deliver_subscribers(&mut self) {
+        if self.ready_to_deliver.is_empty() {
+            return;
+        }
+        if !self.subscribers.is_empty() {
+            for entry in self.ready_to_deliver.drain(..) {
+                self.subscribers.retain(|tx| tx.send(entry.clone()).is_ok());
+            }
+        } else {
+            self.ready_to_deliver.clear();
+        }
+    }
+
+    /// Flush all pending entries to disk, update the WAL header, and deliver
+    /// to subscribers.
     fn flush_pending(&mut self) -> HoronResult<()> {
+        self.flush_pending_deferred()?;
+        self.deliver_subscribers();
+        Ok(())
+    }
+
+    /// Flush all pending entries to disk and update the on-disk WAL header,
+    /// staging flushed entries in `ready_to_deliver`. On any I/O failure
+    /// (e.g. EFBIG / ENOSPC), truncates the file back to its pre-flush length
+    /// and restores the WAL header so no torn bytes are ever left on disk.
+    fn flush_pending_deferred(&mut self) -> HoronResult<()> {
         if self.pending_serialized.is_empty() {
             return Ok(());
         }
 
-        if self.wal_compressed {
-            for chunk in self.pending_serialized.chunks(WAL_BLOCK_SIZE) {
-                let mut block_bytes = Vec::new();
-                for entry_bytes in chunk {
-                    block_bytes.extend_from_slice(entry_bytes);
+        let start_pos = self.file.seek(SeekFrom::End(0))?;
+        let old_entry_count = self.entry_count;
+        let new_entry_count = self.entry_count + self.pending_serialized.len() as u32;
+        let wal_header_pos = self.wal_data_offset - WAL_HEADER_SIZE as u64;
+
+        let write_result: HoronResult<()> = (|| {
+            if self.wal_compressed {
+                let block_cap = if self.durability == DurabilityMode::Fsync || self.batch_size == 0 {
+                    1
+                } else {
+                    WAL_BLOCK_SIZE
+                };
+                for chunk in self.pending_serialized.chunks(block_cap) {
+                    let mut block_bytes = Vec::new();
+                    for entry_bytes in chunk {
+                        block_bytes.extend_from_slice(entry_bytes);
+                    }
+                    wal::write_wal_block(
+                        &mut self.file,
+                        &block_bytes,
+                        chunk.len() as u16,
+                        self.compression_algo,
+                    )?;
                 }
-                wal::write_wal_block(
-                    &mut self.file,
-                    &block_bytes,
-                    chunk.len() as u16,
-                    self.compression_algo,
-                )?;
+            } else {
+                for entry_bytes in &self.pending_serialized {
+                    self.file.write_all(entry_bytes)?;
+                }
             }
-        } else {
-            for entry_bytes in &self.pending_serialized {
-                self.file.write_all(entry_bytes)?;
+
+            // Update WAL header on disk (seek back, write, seek to end)
+            let current_pos = self.file.stream_position()?;
+            self.file.seek(SeekFrom::Start(wal_header_pos))?;
+            wal::write_wal_header(&mut self.file, new_entry_count, self.wal_base_seq)?;
+            self.file.seek(SeekFrom::Start(current_pos))?;
+
+            match self.durability {
+                DurabilityMode::Fsync | DurabilityMode::Batched => {
+                    self.file.sync_data()?;
+                }
+                DurabilityMode::Relaxed => {}
             }
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            // Roll back any partial bytes written to disk and restore the WAL
+            // header so subsequent writes append cleanly right at `start_pos`.
+            let _ = self.file.set_len(start_pos);
+            if self.file.seek(SeekFrom::Start(wal_header_pos)).is_ok() {
+                let _ = wal::write_wal_header(&mut self.file, old_entry_count, self.wal_base_seq);
+            }
+            let _ = self.file.seek(SeekFrom::Start(start_pos));
+            return Err(e);
         }
-        self.entry_count += self.pending_serialized.len() as u32;
 
-        // Update WAL header on disk (seek back, write, seek to end)
-        let current_pos = self.file.stream_position()?;
-        self.file.seek(SeekFrom::Start(self.wal_data_offset - WAL_HEADER_SIZE as u64))?;
-        let base_seq = self.next_seq - self.entry_count;
-        wal::write_wal_header(&mut self.file, self.entry_count, base_seq)?;
-        self.file.seek(SeekFrom::Start(current_pos))?;
-
-        match self.durability {
-            DurabilityMode::Fsync | DurabilityMode::Batched => {
-                self.file.sync_data()?;
-            }
-            DurabilityMode::Relaxed => {}
-        }
-
+        self.entry_count = new_entry_count;
         self.pending_serialized.clear();
         self.pending_count = 0;
         self.last_flush = Instant::now();
 
-        // Fan out to subscribers — strictly after the durability point
-        // above, so a replica can never hold an entry the primary might
-        // lose. Dead receivers are pruned.
         if !self.subscribers.is_empty() {
-            for entry in self.pending_entries.drain(..) {
-                self.subscribers.retain(|tx| tx.send(entry.clone()).is_ok());
-            }
+            self.ready_to_deliver.append(&mut self.pending_entries);
         } else {
             self.pending_entries.clear();
         }
@@ -828,20 +967,28 @@ impl HoronCore {
     ) -> HoronResult<(FixedPoint, FixedPoint)> {
         use std::io::Read;
         let user_dims = semantic_dims.saturating_sub(DIM_USER_DEFINED_START);
-        let mut buf = vec![0u8; user_dims * 16];
-        file.read_exact(&mut buf)?;
         if user_dims == 0 {
             return Err(HoronError::InvalidFormat(
                 "meaning-addressed file with no user semantic dims".into(),
             ));
         }
+        let mut buf = vec![0u8; user_dims * 16];
+        file.read_exact(&mut buf)?;
         // Uniform bounds today: read dim 0 (all dims written identical) and
         // convert once at the format boundary into Q64.64.
         let lo = f64::from_le_bytes(buf[0..8].try_into().unwrap());
         let hi = f64::from_le_bytes(buf[8..16].try_into().unwrap());
-        if !(hi > lo) || !lo.is_finite() || !hi.is_finite() {
+        // Bound magnitude to ±1e15 so FixedPoint::from_f64 and `hi - lo`
+        // stay comfortably inside Q64.64 without overflowing.
+        const MAX_BOUND_MAG: f64 = 1e15;
+        if !(hi > lo)
+            || !lo.is_finite()
+            || !hi.is_finite()
+            || lo.abs() > MAX_BOUND_MAG
+            || hi.abs() > MAX_BOUND_MAG
+        {
             return Err(HoronError::InvalidFormat(
-                "corrupt bounds section (max <= min or non-finite)".into(),
+                "corrupt bounds section (max <= min, non-finite, or out of Q64.64 range)".into(),
             ));
         }
         Ok((FixedPoint::from_f64(lo), FixedPoint::from_f64(hi)))
@@ -924,10 +1071,12 @@ impl HoronCore {
         let wal = WalWriter {
             file,
             next_seq: 1,
+            wal_base_seq: 1,
             entry_count: 0,
             wal_data_offset,
             pending_serialized: Vec::new(),
             pending_entries: Vec::new(),
+            ready_to_deliver: Vec::new(),
             subscribers: Vec::new(),
             pending_count: 0,
             batch_size: config.wal_batch_size,
@@ -1075,13 +1224,20 @@ impl HoronCore {
             lock_timeout: config.lock_timeout,
         };
 
+        let derived_base_seq = if valid_wal_count > 0 {
+            next_seq.saturating_sub(valid_wal_count)
+        } else {
+            wal_base_seq
+        };
         let wal = WalWriter {
             file,
             next_seq,
+            wal_base_seq: derived_base_seq,
             entry_count: valid_wal_count,
             wal_data_offset,
             pending_serialized: Vec::new(),
             pending_entries: Vec::new(),
+            ready_to_deliver: Vec::new(),
             subscribers: Vec::new(),
             pending_count: 0,
             batch_size: config.wal_batch_size,
@@ -1270,13 +1426,20 @@ impl HoronCore {
             lock_timeout: config.lock_timeout,
         };
 
+        let derived_base_seq = if valid_wal_count > 0 {
+            next_seq.saturating_sub(valid_wal_count)
+        } else {
+            wal_base_seq
+        };
         let wal_writer = WalWriter {
             file,
             next_seq,
+            wal_base_seq: derived_base_seq,
             entry_count: valid_wal_count,
             wal_data_offset,
             pending_serialized: Vec::new(),
             pending_entries: Vec::new(),
+            ready_to_deliver: Vec::new(),
             subscribers: Vec::new(),
             pending_count: 0,
             batch_size: config.wal_batch_size,
@@ -1517,17 +1680,12 @@ impl HoronCore {
 
     /// Store data at a key (upsert). Thread-safe.
     ///
-    /// Store is mutated first (engine internal locks), then WAL is appended
-    /// under `Mutex<WalWriter>`. No lock nesting between crates.
-    ///
-    /// This apply-then-log order is required by the compaction fence: an
-    /// entry's sequence number is only assigned once the in-memory store
-    /// already reflects it, so a compaction that fences at that sequence sees
-    /// a consistent store snapshot. One consequence: if the WAL append itself
-    /// fails (a durability error, e.g. disk I/O), the in-memory change has
-    /// already been applied and stays visible — a later successful compaction
-    /// persists it, but a crash before any flush would lose it. The `Err`
-    /// therefore means "not durably committed", not "no change made".
+    /// **Write-ahead order**: the WAL entry (and any newly created ancestor
+    /// entries) is serialized, written, and synced to disk under
+    /// `Mutex<WalWriter>` *before* the in-memory `Store` is mutated. If the
+    /// WAL append fails (e.g. `EFBIG`, `ENOSPC`, `EIO`), any partial disk
+    /// bytes are truncated away and neither memory nor disk reflects the
+    /// failed write, so subsequent writes continue cleanly without data loss.
     pub fn put(&self, key: &str, data: &[u8]) -> HoronResult<()> {
         self.put_inner(key, data, true)
     }
@@ -1562,10 +1720,10 @@ impl HoronCore {
         let key = normalize_key(key);
         Self::validate_write(&key, data.len(), None)?;
 
-        // Hold the WAL mutex across existence-check, Store mutation, and WAL
-        // append so concurrent writers on the same key always apply to memory
-        // and the WAL in the exact same order (eliminates concurrent upsert
-        // duplicate-INSERT loss and put-vs-remove ordering inversion).
+        // Hold the WAL mutex across existence-check, WAL append, and Store
+        // mutation so concurrent writers on the same key always apply to disk
+        // and memory in the exact same order, and so compaction never observes
+        // a fence_seq before its in-memory mutation is visible.
         // Lock hierarchy: wal -> partial.view -> partial.tombstones.
         let should_compact = {
             let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
@@ -1587,65 +1745,76 @@ impl HoronCore {
             if is_update {
                 self.check_write(&key)?;
             }
-            if let Some(p) = &self.partial {
-                // Promote a live snapshot-resident node first so its metadata and
-                // semantics survive an update (tombstoned nodes are NOT promoted,
-                // so a re-insert after delete starts clean), then write data-only
-                // and clear any tombstone.
-                {
-                    let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-                    let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
-                    let _ = promote_from_view(&self.store, &view, &tombs, &key);
-                    ensure_ancestors(&self.store, &view, &key);
-                    Store::put_data_only(&self.store, &key, data)?;
-                    tombs.remove(&key);
-                }
-            } else if geometry {
-                self.store.put(&key, data)?;
-            } else {
-                self.store.put_data_only(&key, data)?;
-            }
 
             let sem_bytes = self.header.semantic_dims as usize * 16;
-            // Log the ancestors this put created, parents-first, before the
-            // leaf's own entry (replay requires parents before children).
-            for ancestor in &new_ancestors {
-                let mut metadata: Vec<(String, String)> = self
-                    .store
-                    .get_meta(ancestor)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|(k, _)| {
-                        k != "key" && k != "size" && k != "created_at" && k != "updated_at"
-                    })
-                    .collect();
-                metadata.sort();
-                let entry = WalEntry {
-                    seq: wal.next_seq,
-                    op: OP_INSERT,
-                    key: ancestor.clone(),
-                    payload: WalPayload::Insert(NodeEntry {
+            let base_seq = wal.next_seq;
+
+            // When creating new geometric ancestors in full mode, `Store::put`
+            // assigns each ancestor's `_child_index` metadata so WAL entries
+            // stay byte-identical to the format corpus. Because neither `key`
+            // nor any entry in `new_ancestors` existed prior to this call, a
+            // WAL failure rolls them back completely in reverse depth order so
+            // memory and disk stay in exact agreement.
+            // For every other path (updates, flat inserts, data-only, partial),
+            // the WAL is written strictly BEFORE memory is mutated.
+            let needs_geometric_ancestors =
+                !is_update && !new_ancestors.is_empty() && geometry && self.partial.is_none();
+
+            if needs_geometric_ancestors {
+                self.store.put(&key, data)?;
+                let mut entries = Vec::with_capacity(new_ancestors.len() + 1);
+                for (i, ancestor) in new_ancestors.iter().enumerate() {
+                    let seq = match base_seq.checked_add(i as u32) {
+                        Some(s) => s,
+                        None => {
+                            let _ = self.store.remove(&key);
+                            for a in new_ancestors.iter().rev() {
+                                let _ = self.store.remove(a);
+                            }
+                            return Err(HoronError::InvalidOperation(
+                                "WAL sequence space exhausted (u32 seq at its maximum)".to_string(),
+                            ));
+                        }
+                    };
+                    let mut metadata: Vec<(String, String)> = self
+                        .store
+                        .get_meta(ancestor)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|(k, _)| {
+                            k != "key"
+                                && k != "size"
+                                && k != "created_at"
+                                && k != "updated_at"
+                        })
+                        .collect();
+                    metadata.sort();
+                    entries.push(WalEntry {
+                        seq,
+                        op: OP_INSERT,
                         key: ancestor.clone(),
-                        data: Vec::new(),
-                        metadata,
-                        semantic_coords: vec![0u8; sem_bytes],
-                    }),
-                };
-                wal.append(&entry)?;
-            }
-            let entry = if is_update {
-                WalEntry {
-                    seq: wal.next_seq,
-                    op: OP_UPDATE,
-                    key: key.clone(),
-                    payload: WalPayload::Update {
-                        data: data.to_vec(),
-                        metadata: vec![],
-                    },
+                        payload: WalPayload::Insert(NodeEntry {
+                            key: ancestor.clone(),
+                            data: Vec::new(),
+                            metadata,
+                            semantic_coords: vec![0u8; sem_bytes],
+                        }),
+                    });
                 }
-            } else {
-                WalEntry {
-                    seq: wal.next_seq,
+                let leaf_seq = match base_seq.checked_add(new_ancestors.len() as u32) {
+                    Some(s) => s,
+                    None => {
+                        let _ = self.store.remove(&key);
+                        for a in new_ancestors.iter().rev() {
+                            let _ = self.store.remove(a);
+                        }
+                        return Err(HoronError::InvalidOperation(
+                            "WAL sequence space exhausted (u32 seq at its maximum)".to_string(),
+                        ));
+                    }
+                };
+                entries.push(WalEntry {
+                    seq: leaf_seq,
                     op: OP_INSERT,
                     key: key.clone(),
                     payload: WalPayload::Insert(NodeEntry {
@@ -1654,9 +1823,103 @@ impl HoronCore {
                         metadata: vec![],
                         semantic_coords: vec![0u8; sem_bytes],
                     }),
+                });
+                if let Err(e) = wal.append_batch_deferred(&entries) {
+                    let _ = self.store.remove(&key);
+                    for a in new_ancestors.iter().rev() {
+                        let _ = self.store.remove(a);
+                    }
+                    return Err(e);
                 }
-            };
-            wal.append(&entry)?;
+                wal.deliver_subscribers();
+            } else {
+                let mut entries = Vec::with_capacity(new_ancestors.len() + 1);
+                for (i, ancestor) in new_ancestors.iter().enumerate() {
+                    let seq = base_seq.checked_add(i as u32).ok_or_else(|| {
+                        HoronError::InvalidOperation(
+                            "WAL sequence space exhausted (u32 seq at its maximum)".to_string(),
+                        )
+                    })?;
+                    let metadata = if self.partial.is_none() {
+                        vec![(
+                            "content_type".to_string(),
+                            "application/x-directory".to_string(),
+                        )]
+                    } else {
+                        Vec::new()
+                    };
+                    entries.push(WalEntry {
+                        seq,
+                        op: OP_INSERT,
+                        key: ancestor.clone(),
+                        payload: WalPayload::Insert(NodeEntry {
+                            key: ancestor.clone(),
+                            data: Vec::new(),
+                            metadata,
+                            semantic_coords: vec![0u8; sem_bytes],
+                        }),
+                    });
+                }
+                let leaf_seq = base_seq
+                    .checked_add(new_ancestors.len() as u32)
+                    .ok_or_else(|| {
+                        HoronError::InvalidOperation(
+                            "WAL sequence space exhausted (u32 seq at its maximum)".to_string(),
+                        )
+                    })?;
+                entries.push(if is_update {
+                    WalEntry {
+                        seq: leaf_seq,
+                        op: OP_UPDATE,
+                        key: key.clone(),
+                        payload: WalPayload::Update {
+                            data: data.to_vec(),
+                            metadata: vec![],
+                        },
+                    }
+                } else {
+                    WalEntry {
+                        seq: leaf_seq,
+                        op: OP_INSERT,
+                        key: key.clone(),
+                        payload: WalPayload::Insert(NodeEntry {
+                            key: key.clone(),
+                            data: data.to_vec(),
+                            metadata: vec![],
+                            semantic_coords: vec![0u8; sem_bytes],
+                        }),
+                    }
+                });
+
+                // Write-Ahead: append to WAL FIRST before mutating memory.
+                // If WAL I/O fails (e.g. EFBIG/ENOSPC), disk and WalWriter are
+                // rolled back and memory is never modified.
+                let cp = wal.checkpoint()?;
+                wal.append_batch_deferred(&entries)?;
+
+                let apply_res: HoronResult<()> = (|| {
+                    if let Some(p) = &self.partial {
+                        let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                        let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
+                        let _ = promote_from_view(&self.store, &view, &tombs, &key);
+                        ensure_ancestors(&self.store, &view, &key);
+                        Store::put_data_only(&self.store, &key, data)?;
+                        tombs.remove(&key);
+                    } else if geometry {
+                        self.store.put(&key, data)?;
+                    } else {
+                        self.store.put_data_only(&key, data)?;
+                    }
+                    Ok(())
+                })();
+
+                if let Err(e) = apply_res {
+                    wal.rollback_to(cp);
+                    return Err(e);
+                }
+                wal.deliver_subscribers();
+            }
+
             self.config.auto_compact_threshold > 0
                 && wal.total_entries() >= self.config.auto_compact_threshold
         };
@@ -1689,32 +1952,40 @@ impl HoronCore {
 
         let should_compact = {
             let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(p) = &self.partial {
-                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-                let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
-                let in_store = self.store.exists(&key);
-                let in_snapshot = view.by_key.contains_key(&key);
-                let tombstoned = tombs.contains(&key);
-                if !in_store && (!in_snapshot || tombstoned) {
-                    return Err(HoronError::Store(
-                        horon_engine::store::StoreError::NotFound(key),
-                    ));
-                }
-                if in_store {
-                    self.store.remove(&key)?;
-                }
-                tombs.insert(key.clone());
-            } else {
-                self.store.remove(&key)?;
+            if !self.exists_inner(&key) {
+                return Err(HoronError::Store(
+                    horon_engine::store::StoreError::NotFound(key),
+                ));
             }
 
             let entry = WalEntry {
                 seq: wal.next_seq,
                 op: OP_DELETE,
-                key,
+                key: key.clone(),
                 payload: WalPayload::Delete,
             };
-            wal.append(&entry)?;
+            let cp = wal.checkpoint()?;
+            wal.append_batch_deferred(std::slice::from_ref(&entry))?;
+
+            let apply_res: HoronResult<()> = (|| {
+                if let Some(p) = &self.partial {
+                    let _view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                    let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
+                    if self.store.exists(&key) {
+                        self.store.remove(&key)?;
+                    }
+                    tombs.insert(key.clone());
+                } else {
+                    self.store.remove(&key)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = apply_res {
+                wal.rollback_to(cp);
+                return Err(e);
+            }
+            wal.deliver_subscribers();
+
             self.config.auto_compact_threshold > 0
                 && wal.total_entries() >= self.config.auto_compact_threshold
         };
@@ -1930,23 +2201,39 @@ impl HoronCore {
 
         let should_compact = {
             let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(p) = &self.partial {
-                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-                let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
-                promote_from_view(&self.store, &view, &tombs, &key)?;
+            if !self.exists_inner(&key) {
+                return Err(HoronError::Store(
+                    horon_engine::store::StoreError::NotFound(key),
+                ));
             }
-            self.store.set_meta(&key, name, value)?;
 
             let entry = WalEntry {
                 seq: wal.next_seq,
                 op: OP_SET_META,
-                key,
+                key: key.clone(),
                 payload: WalPayload::SetMeta {
                     meta_key: name.to_string(),
                     meta_value: value.to_string(),
                 },
             };
-            wal.append(&entry)?;
+            let cp = wal.checkpoint()?;
+            wal.append_batch_deferred(std::slice::from_ref(&entry))?;
+
+            let apply_res: HoronResult<()> = (|| {
+                if let Some(p) = &self.partial {
+                    let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                    let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
+                    promote_from_view(&self.store, &view, &tombs, &key)?;
+                }
+                self.store.set_meta(&key, name, value)?;
+                Ok(())
+            })();
+            if let Err(e) = apply_res {
+                wal.rollback_to(cp);
+                return Err(e);
+            }
+            wal.deliver_subscribers();
+
             self.config.auto_compact_threshold > 0
                 && wal.total_entries() >= self.config.auto_compact_threshold
         };
@@ -2028,20 +2315,36 @@ impl HoronCore {
 
         let should_compact = {
             let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(p) = &self.partial {
-                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-                let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
-                promote_from_view(&self.store, &view, &tombs, &key)?;
+            if !self.exists_inner(&key) {
+                return Err(HoronError::Store(
+                    horon_engine::store::StoreError::NotFound(key),
+                ));
             }
-            self.store.set_semantic(&key, coords.clone())?;
 
             let entry = WalEntry {
                 seq: wal.next_seq,
                 op: OP_SET_SEMANTIC,
-                key,
-                payload: WalPayload::SetSemantic { coords },
+                key: key.clone(),
+                payload: WalPayload::SetSemantic { coords: coords.clone() },
             };
-            wal.append(&entry)?;
+            let cp = wal.checkpoint()?;
+            wal.append_batch_deferred(std::slice::from_ref(&entry))?;
+
+            let apply_res: HoronResult<()> = (|| {
+                if let Some(p) = &self.partial {
+                    let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                    let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
+                    promote_from_view(&self.store, &view, &tombs, &key)?;
+                }
+                self.store.set_semantic(&key, coords)?;
+                Ok(())
+            })();
+            if let Err(e) = apply_res {
+                wal.rollback_to(cp);
+                return Err(e);
+            }
+            wal.deliver_subscribers();
+
             self.config.auto_compact_threshold > 0
                 && wal.total_entries() >= self.config.auto_compact_threshold
         };
@@ -2073,22 +2376,38 @@ impl HoronCore {
 
         let should_compact = {
             let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(p) = &self.partial {
-                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-                let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
-                promote_from_view(&self.store, &view, &tombs, &key)?;
+            if !self.exists_inner(&key) {
+                return Err(HoronError::Store(
+                    horon_engine::store::StoreError::NotFound(key),
+                ));
             }
-            self.store.set_semantic(&key, Vec::new())?;
 
             let entry = WalEntry {
                 seq: wal.next_seq,
                 op: OP_SET_SEMANTIC,
-                key,
+                key: key.clone(),
                 payload: WalPayload::SetSemantic {
                     coords: vec![0u8; self.sem_layout().mem_bytes()],
                 },
             };
-            wal.append(&entry)?;
+            let cp = wal.checkpoint()?;
+            wal.append_batch_deferred(std::slice::from_ref(&entry))?;
+
+            let apply_res: HoronResult<()> = (|| {
+                if let Some(p) = &self.partial {
+                    let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+                    let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
+                    promote_from_view(&self.store, &view, &tombs, &key)?;
+                }
+                self.store.set_semantic(&key, Vec::new())?;
+                Ok(())
+            })();
+            if let Err(e) = apply_res {
+                wal.rollback_to(cp);
+                return Err(e);
+            }
+            wal.deliver_subscribers();
+
             self.config.auto_compact_threshold > 0
                 && wal.total_entries() >= self.config.auto_compact_threshold
         };
@@ -2724,7 +3043,7 @@ impl HoronCore {
         let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
         wal.flush_pending()?;
 
-        let base_seq = wal.next_seq - wal.entry_count;
+        let base_seq = wal.wal_base_seq;
         if from_seq < base_seq {
             return Ok(WalTail::SnapshotRequired { base_seq });
         }
@@ -3215,6 +3534,7 @@ impl HoronCore {
         // Update WalWriter state
         wal.file = new_file;
         wal.entry_count = concurrent_entries.len() as u32;
+        wal.wal_base_seq = fence_seq;
         wal.wal_data_offset = new_wal_data_offset;
         wal.pending_serialized.clear();
         wal.pending_count = 0;
@@ -3692,6 +4012,12 @@ where
 /// and incremental resume from a previously validated byte offset
 /// (`initial_expected_seq = Some(next_seq)`). Returns
 /// `(next_seq, valid_count, valid_end_offset, seq_mismatch_on_first)`.
+///
+/// Distinguishes a genuine crash-truncated tail at EOF (stops cleanly at
+/// `valid_end_offset` so the writer can truncate the partial final record) from
+/// **mid-WAL corruption** (a corrupted entry or block followed by more bytes /
+/// subsequent committed entries), which returns `Err(HoronError::CorruptedWalEntry)`
+/// so committed history is never silently truncated away.
 #[allow(clippy::too_many_arguments)]
 fn scan_wal_from<F>(
     file: &mut File,
@@ -3706,6 +4032,7 @@ fn scan_wal_from<F>(
 where
     F: FnMut(&WalEntry) -> HoronResult<()>,
 {
+    let file_len = file.metadata()?.len();
     let mut next_seq = fallback_next_seq;
     let mut valid: u32 = 0;
     let mut expected_seq = initial_expected_seq;
@@ -3724,39 +4051,93 @@ where
      -> HoronResult<bool> {
         if let Some(exp) = *expected_seq {
             if entry.seq != exp {
-                if *valid == 0 {
+                if *valid == 0 && initial_expected_seq.is_some() {
                     *seq_mismatch_on_first = true;
+                    return Ok(false);
                 }
-                log::warn!(
-                    "WAL scan stopped: sequence break (expected {}, found {})",
-                    exp, entry.seq
-                );
-                return Ok(false);
+                return Err(HoronError::CorruptedWalEntry {
+                    seq: exp,
+                    message: format!(
+                        "WAL sequence break (expected {}, found {}) — refusing to truncate",
+                        exp, entry.seq
+                    ),
+                });
             }
         }
-        *expected_seq = Some(entry.seq + 1);
-        *next_seq = entry.seq + 1;
+        let next = entry.seq.checked_add(1).ok_or_else(|| {
+            HoronError::CorruptedWalEntry {
+                seq: entry.seq,
+                message: "WAL entry sequence u32::MAX overflows next_seq".to_string(),
+            }
+        })?;
+        *expected_seq = Some(next);
+        *next_seq = next;
         apply(&entry)?;
-        *valid += 1;
+        *valid = valid.saturating_add(1);
         Ok(true)
     };
 
     if wal_compressed {
         // Blocks are accepted all-or-nothing: a block with a torn entry or an
-        // internal sequence break is discarded whole, so the valid region
-        // always ends on a block boundary (writers emit whole blocks
-        // atomically; a partially-valid block only arises from corruption).
+        // internal sequence break is discarded whole at EOF, or reported as
+        // mid-WAL corruption if committed data follows it.
         'blocks: loop {
-            match wal::read_wal_block(file, algo) {
-                Ok(Some((block_data, block_entry_count))) => {
+            let block_start = file.stream_position()?;
+            if block_start >= file_len {
+                break;
+            }
+            match wal::read_wal_block_detailed(file, algo) {
+                wal::WalBlockReadStatus::CleanEof => break,
+                wal::WalBlockReadStatus::Valid {
+                    decompressed: block_data,
+                    entry_count: block_entry_count,
+                } => {
+                    let block_end = file.stream_position()?;
+                    let more_bytes_follow = block_end < file_len;
                     // Parse and validate the whole block before applying.
                     let mut cursor = std::io::Cursor::new(&block_data);
-                    let mut entries = Vec::with_capacity(block_entry_count as usize);
+                    let mut entries = Vec::with_capacity((block_entry_count as usize).min(WAL_BLOCK_SIZE));
                     for _ in 0..block_entry_count {
-                        match WalEntry::read_from(&mut cursor, layout) {
-                            Ok(Some(entry)) => entries.push(entry),
-                            Ok(None) => break 'blocks,
-                            Err(e) => {
+                        match WalEntry::read_from_detailed(&mut cursor, layout) {
+                            wal::WalReadStatus::Valid(entry) => entries.push(entry),
+                            wal::WalReadStatus::BadCrc { seq } => {
+                                if more_bytes_follow {
+                                    return Err(HoronError::CorruptedWalEntry {
+                                        seq,
+                                        message: format!(
+                                            "mid-WAL CRC mismatch inside compressed block at byte {} ({} bytes follow); refusing to truncate",
+                                            block_start,
+                                            file_len - block_end
+                                        ),
+                                    });
+                                }
+                                log::warn!("WAL scan stopped: bad CRC in final block");
+                                break 'blocks;
+                            }
+                            wal::WalReadStatus::CleanEof | wal::WalReadStatus::Truncated => {
+                                if more_bytes_follow {
+                                    return Err(HoronError::CorruptedWalEntry {
+                                        seq: next_seq,
+                                        message: format!(
+                                            "mid-WAL truncated entry inside compressed block at byte {} ({} bytes follow); refusing to truncate",
+                                            block_start,
+                                            file_len - block_end
+                                        ),
+                                    });
+                                }
+                                log::warn!("WAL scan stopped: truncated entry in final block");
+                                break 'blocks;
+                            }
+                            wal::WalReadStatus::Invalid(e) => {
+                                if more_bytes_follow {
+                                    return Err(HoronError::CorruptedWalEntry {
+                                        seq: next_seq,
+                                        message: format!(
+                                            "mid-WAL corrupt entry in compressed block at byte {}: {}",
+                                            block_start, e
+                                        ),
+                                    });
+                                }
                                 log::warn!("WAL scan stopped: torn entry in block ({})", e);
                                 break 'blocks;
                             }
@@ -3770,44 +4151,98 @@ where
                     };
                     if let Some(exp) = expected_seq {
                         if first != exp {
-                            if valid == 0 {
+                            if valid == 0 && initial_expected_seq.is_some() {
                                 seq_mismatch_on_first = true;
+                                break 'blocks;
                             }
-                            log::warn!(
-                                "WAL scan stopped: sequence break at block boundary (expected {}, found {})",
-                                exp, first
-                            );
-                            break 'blocks;
+                            return Err(HoronError::CorruptedWalEntry {
+                                seq: exp,
+                                message: format!(
+                                    "WAL sequence break at block boundary (expected {}, found {})",
+                                    exp, first
+                                ),
+                            });
                         }
                     }
-                    if entries.iter().enumerate().any(|(i, e)| e.seq != first + i as u32) {
-                        log::warn!("WAL scan stopped: sequence break inside block");
-                        break 'blocks;
+                    if entries
+                        .iter()
+                        .enumerate()
+                        .any(|(i, e)| first.checked_add(i as u32) != Some(e.seq))
+                    {
+                        return Err(HoronError::CorruptedWalEntry {
+                            seq: first,
+                            message: "WAL sequence break or overflow inside compressed block".to_string(),
+                        });
                     }
                     for entry in entries {
-                        // Cannot fail the seq check (pre-validated above).
-                        accept(
+                        if !accept(
                             entry,
                             &mut expected_seq,
                             &mut next_seq,
                             &mut valid,
                             &mut seq_mismatch_on_first,
                             &mut apply,
-                        )?;
+                        )? {
+                            break 'blocks;
+                        }
                     }
-                    valid_end = file.stream_position()?;
+                    valid_end = block_end;
                 }
-                Ok(None) => break,
-                Err(e) => {
-                    log::warn!("WAL scan stopped: unreadable block ({})", e);
+                wal::WalBlockReadStatus::DecompressFailed { error } => {
+                    let pos_after = file.stream_position()?;
+                    if pos_after < file_len
+                        || has_subsequent_valid_compressed_block(
+                            file,
+                            block_start + 1,
+                            file_len,
+                            algo,
+                            layout,
+                            next_seq,
+                        )?
+                    {
+                        return Err(HoronError::CorruptedWalEntry {
+                            seq: next_seq,
+                            message: format!(
+                                "mid-WAL compressed block corruption at byte {} ({}); refusing to truncate",
+                                block_start, error
+                            ),
+                        });
+                    }
+                    log::warn!("WAL scan stopped: unreadable final block ({})", error);
+                    break;
+                }
+                wal::WalBlockReadStatus::Truncated | wal::WalBlockReadStatus::InvalidHeader => {
+                    if has_subsequent_valid_compressed_block(
+                        file,
+                        block_start + 1,
+                        file_len,
+                        algo,
+                        layout,
+                        next_seq,
+                    )? {
+                        return Err(HoronError::CorruptedWalEntry {
+                            seq: next_seq,
+                            message: format!(
+                                "mid-WAL corrupt block header/payload at byte {} (valid subsequent blocks exist); refusing to truncate",
+                                block_start
+                            ),
+                        });
+                    }
+                    log::warn!("WAL scan stopped: torn final compressed block at byte {}", block_start);
                     break;
                 }
             }
         }
     } else {
         loop {
-            match WalEntry::read_from(file, layout) {
-                Ok(Some(entry)) => {
+            let entry_start = file.stream_position()?;
+            if entry_start >= file_len {
+                break;
+            }
+            match WalEntry::read_from_detailed(file, layout) {
+                wal::WalReadStatus::CleanEof => break,
+                wal::WalReadStatus::Valid(entry) => {
+                    let entry_end = file.stream_position()?;
                     if !accept(
                         entry,
                         &mut expected_seq,
@@ -3818,10 +4253,58 @@ where
                     )? {
                         break;
                     }
-                    valid_end = file.stream_position()?;
+                    valid_end = entry_end;
                 }
-                Ok(None) => break,
-                Err(e) => {
+                wal::WalReadStatus::BadCrc { seq } => {
+                    let pos_after = file.stream_position()?;
+                    if pos_after < file_len {
+                        return Err(HoronError::CorruptedWalEntry {
+                            seq,
+                            message: format!(
+                                "mid-WAL CRC mismatch at byte {} ({} bytes follow); refusing to truncate",
+                                entry_start,
+                                file_len - pos_after
+                            ),
+                        });
+                    }
+                    log::warn!("WAL scan stopped: bad CRC in final tail entry at byte {}", entry_start);
+                    break;
+                }
+                wal::WalReadStatus::Truncated => {
+                    if has_subsequent_valid_uncompressed_entry(
+                        file,
+                        entry_start + 1,
+                        file_len,
+                        layout,
+                        next_seq,
+                    )? {
+                        return Err(HoronError::CorruptedWalEntry {
+                            seq: next_seq,
+                            message: format!(
+                                "mid-WAL corrupt length/framing at byte {} (valid subsequent entries exist); refusing to truncate",
+                                entry_start
+                            ),
+                        });
+                    }
+                    log::warn!("WAL scan stopped: truncated final tail entry at byte {}", entry_start);
+                    break;
+                }
+                wal::WalReadStatus::Invalid(e) => {
+                    if has_subsequent_valid_uncompressed_entry(
+                        file,
+                        entry_start + 1,
+                        file_len,
+                        layout,
+                        next_seq,
+                    )? {
+                        return Err(HoronError::CorruptedWalEntry {
+                            seq: next_seq,
+                            message: format!(
+                                "mid-WAL corrupt entry at byte {} ({}; valid subsequent entries exist); refusing to truncate",
+                                entry_start, e
+                            ),
+                        });
+                    }
                     log::warn!("WAL scan stopped: torn tail entry ({})", e);
                     break;
                 }
@@ -3838,6 +4321,105 @@ where
         }
     }
     Ok((next_seq, valid, valid_end, seq_mismatch_on_first))
+}
+
+/// Probe bytes in `[search_start, file_len)` for any CRC-verified uncompressed
+/// WAL entry continuing near `min_seq`. Used only on the error path when an
+/// entry fails parsing/truncation before EOF, to prove whether committed
+/// entries sit behind a mid-WAL bit-flip.
+fn has_subsequent_valid_uncompressed_entry(
+    file: &mut File,
+    search_start: u64,
+    file_len: u64,
+    layout: &SemLayout,
+    min_seq: u32,
+) -> HoronResult<bool> {
+    use std::io::Read;
+    if search_start >= file_len {
+        return Ok(false);
+    }
+    let remaining = (file_len - search_start) as usize;
+    // Cap scan buffer at 8 MiB to stay bounded on huge corrupt files; if more
+    // than 8 MiB follows an entry error, scan the first 8 MiB window which
+    // covers any normal entry boundary.
+    let probe_len = remaining.min(8 * 1024 * 1024);
+    let saved_pos = file.stream_position()?;
+    file.seek(SeekFrom::Start(search_start))?;
+    let mut buf = vec![0u8; probe_len];
+    file.read_exact(&mut buf)?;
+    file.seek(SeekFrom::Start(saved_pos))?;
+
+    let targets: Vec<(u32, [u8; 4])> = (0..=16u32)
+        .filter_map(|d| min_seq.checked_add(d).map(|s| (s, s.to_le_bytes())))
+        .collect();
+
+    if buf.len() < 11 {
+        return Ok(false);
+    }
+    for i in 0..=buf.len() - 4 {
+        let cand = [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
+        for &(seq, pat) in &targets {
+            if cand == pat {
+                let mut cur = std::io::Cursor::new(&buf[i..]);
+                if let wal::WalReadStatus::Valid(e) = WalEntry::read_from_detailed(&mut cur, layout)
+                {
+                    if e.seq == seq {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Probe bytes in `[search_start, file_len)` for a valid compressed WAL block
+/// (6-byte header + zstd frame magic `28 B5 2F FD`) whose first entry passes
+/// CRC32 with a plausible subsequent sequence number.
+fn has_subsequent_valid_compressed_block(
+    file: &mut File,
+    search_start: u64,
+    file_len: u64,
+    algo: u8,
+    layout: &SemLayout,
+    min_seq: u32,
+) -> HoronResult<bool> {
+    use std::io::Read;
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    if search_start >= file_len || algo != ALGO_ZSTD {
+        return Ok(false);
+    }
+    let remaining = (file_len - search_start) as usize;
+    let probe_len = remaining.min(8 * 1024 * 1024);
+    if probe_len < 10 {
+        return Ok(false);
+    }
+    let saved_pos = file.stream_position()?;
+    file.seek(SeekFrom::Start(search_start))?;
+    let mut buf = vec![0u8; probe_len];
+    file.read_exact(&mut buf)?;
+    file.seek(SeekFrom::Start(saved_pos))?;
+
+    let max_seq = min_seq.saturating_add((WAL_BLOCK_SIZE as u32) * 4);
+    for magic_pos in 6..=buf.len() - 4 {
+        if buf[magic_pos..magic_pos + 4] == ZSTD_MAGIC {
+            let block_off = magic_pos - 6;
+            let mut cur = std::io::Cursor::new(&buf[block_off..]);
+            if let wal::WalBlockReadStatus::Valid { decompressed, .. } =
+                wal::read_wal_block_detailed(&mut cur, algo)
+            {
+                let mut inner = std::io::Cursor::new(&decompressed);
+                if let wal::WalReadStatus::Valid(e) =
+                    WalEntry::read_from_detailed(&mut inner, layout)
+                {
+                    if e.seq >= min_seq && e.seq <= max_seq {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 
@@ -4571,12 +5153,9 @@ impl HoronReader {
         let meaning_addressed = header.flags & FLAG_MEANING_ADDRESSED != 0;
 
         if meaning_addressed {
-            // Skip the v3 bounds section: readers do not place nodes, so the
-            // bounds are not needed to reconstruct the view.
-            let bounds_len = (header.semantic_dims as usize)
-                .saturating_sub(DIM_USER_DEFINED_START)
-                * 16;
-            file.seek(SeekFrom::Current(bounds_len as i64))?;
+            // Validate the v3 bounds section even on read-only open so crafted
+            // files fail cleanly rather than seeking past EOF or into garbage.
+            let _ = HoronCore::read_bounds_section(&mut file, header.semantic_dims as usize)?;
         }
 
         // Capture snapshot header fields for compaction fingerprinting.

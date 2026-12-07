@@ -157,23 +157,61 @@ impl GeoHeader {
         let dimension = buf[6];
         let semantic_dims = buf[7];
 
-        if flags & FLAG_MEANING_ADDRESSED != 0 && version < VERSION_MEANING_ADDRESSED {
-            return Err(HoronError::InvalidFormat(
-                "meaning-addressed flag requires format v3".to_string(),
-            ));
+        if dimension != 4 {
+            return Err(HoronError::InvalidFormat(format!(
+                "unsupported structural dimension: {} (supported: 4)",
+                dimension
+            )));
         }
 
-        if flags & FLAG_QUANTIZED_SEMANTIC != 0 && version < VERSION_QUANTIZED {
-            return Err(HoronError::InvalidFormat(
-                "quantized-semantic flag requires format v4".to_string(),
-            ));
+        if flags & FLAG_MEANING_ADDRESSED != 0 {
+            if version < VERSION_MEANING_ADDRESSED {
+                return Err(HoronError::InvalidFormat(
+                    "meaning-addressed flag requires format v3".to_string(),
+                ));
+            }
+            if flags & FLAG_COMPRESSION != 0 {
+                return Err(HoronError::InvalidFormat(
+                    "meaning-addressed flag is incompatible with snapshot compression".to_string(),
+                ));
+            }
+            if (semantic_dims as usize) <= DIM_USER_DEFINED_START {
+                return Err(HoronError::InvalidFormat(format!(
+                    "meaning-addressed flag requires semantic_dims > {} (got {})",
+                    DIM_USER_DEFINED_START, semantic_dims
+                )));
+            }
+        }
+
+        if flags & FLAG_QUANTIZED_SEMANTIC != 0 {
+            if version < VERSION_QUANTIZED {
+                return Err(HoronError::InvalidFormat(
+                    "quantized-semantic flag requires format v4".to_string(),
+                ));
+            }
+            if (semantic_dims as usize) <= DIM_USER_DEFINED_START {
+                return Err(HoronError::InvalidFormat(format!(
+                    "quantized-semantic flag requires semantic_dims > {} (got {})",
+                    DIM_USER_DEFINED_START, semantic_dims
+                )));
+            }
         }
 
         let tau_raw = i128::from_le_bytes(buf[8..24].try_into().unwrap());
+        // Valid Sarkar scale factor τ in Q64.64: must be strictly positive and
+        // bounded so `(-tau).exp()` and `44 / tau` cannot overflow or divide by zero.
+        const MIN_TAU_RAW: i128 = 1i128 << 24; // 2^-40
+        const MAX_TAU_RAW: i128 = 64i128 << 64; // 64.0
+        if !(MIN_TAU_RAW..=MAX_TAU_RAW).contains(&tau_raw) {
+            return Err(HoronError::InvalidFormat(format!(
+                "invalid tau_raw {} (must be strictly positive and within safe Q64.64 bounds)",
+                tau_raw
+            )));
+        }
         let node_count = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
 
-        // Validate compression algo if compression enabled
-        if flags & FLAG_COMPRESSION != 0 {
+        // Validate compression algo if snapshot or WAL compression is enabled.
+        if (flags & (FLAG_COMPRESSION | FLAG_WAL_COMPRESSED)) != 0 {
             let algo = (flags & FLAG_ALGO_MASK) >> FLAG_ALGO_SHIFT;
             if algo > ALGO_LZ4 {
                 return Err(HoronError::UnsupportedCompression(algo));

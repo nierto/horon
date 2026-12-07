@@ -41,6 +41,102 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_MAX_REDIRECTS: usize = 5;
 /// Hard ceiling on response header size (64 KiB) to bound untrusted input.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Default maximum HTTP response body size (1 GiB, matching `MAX_SNAPSHOT_BYTES`).
+pub const DEFAULT_MAX_HTTP_BODY_BYTES: usize = crate::format::MAX_SNAPSHOT_BYTES;
+
+/// Cryptographic authenticity verifier for replicated `.htt` payloads.
+///
+/// CRC32 checksums inside `.htt` files detect accidental corruption, not an
+/// active attacker or untrusted CDN/mirror. Attach a `ReplicaVerifier` (such as
+/// [`HmacSha256Verifier`]) via [`HoronPuller::with_verifier`] or
+/// [`HoronPuller::with_hmac_sha256_key`] so every full snapshot and incremental
+/// WAL tail is cryptographically verified *before* touching the local file.
+pub trait ReplicaVerifier: Send + Sync {
+    /// Verify a complete `.htt` file payload before atomic installation.
+    fn verify_full(
+        &self,
+        bytes: &[u8],
+        etag: Option<&str>,
+        signature: Option<&str>,
+    ) -> HoronResult<()>;
+
+    /// Verify an incremental WAL tail starting at `offset` before appending.
+    fn verify_tail(
+        &self,
+        offset: u64,
+        tail_bytes: &[u8],
+        etag: Option<&str>,
+        signature: Option<&str>,
+    ) -> HoronResult<()>;
+}
+
+/// Zero-dependency HMAC-SHA256 [`ReplicaVerifier`].
+///
+/// Publishers sign responses in the `X-Horon-Signature` HTTP header as
+/// `hmac-sha256=<64-lowercase-hex>` (or bare `<64-hex>`):
+/// - Full file (`200 OK`): [`sign_full_hmac_sha256`] computes
+///   `HMAC-SHA256(key, b"horon-full-v1:" || bytes)`.
+/// - Incremental range tail (`206 Partial Content`): [`sign_tail_hmac_sha256`]
+///   computes `HMAC-SHA256(key, b"horon-tail-v1:" || offset.to_le_bytes() || tail_bytes)`.
+#[derive(Clone)]
+pub struct HmacSha256Verifier {
+    key: Vec<u8>,
+}
+
+impl HmacSha256Verifier {
+    /// Create a verifier from a shared secret key.
+    pub fn new(key: impl Into<Vec<u8>>) -> Self {
+        Self { key: key.into() }
+    }
+}
+
+impl ReplicaVerifier for HmacSha256Verifier {
+    fn verify_full(
+        &self,
+        bytes: &[u8],
+        _etag: Option<&str>,
+        signature: Option<&str>,
+    ) -> HoronResult<()> {
+        let sig_hex = signature.ok_or_else(|| {
+            HoronError::InvalidFormat(
+                "missing X-Horon-Signature header on full replica response".to_string(),
+            )
+        })?;
+        let expected = compute_full_mac(&self.key, bytes);
+        verify_mac_header(sig_hex, &expected, "full replica")
+    }
+
+    fn verify_tail(
+        &self,
+        offset: u64,
+        tail_bytes: &[u8],
+        _etag: Option<&str>,
+        signature: Option<&str>,
+    ) -> HoronResult<()> {
+        let sig_hex = signature.ok_or_else(|| {
+            HoronError::InvalidFormat(
+                "missing X-Horon-Signature header on incremental WAL tail response".to_string(),
+            )
+        })?;
+        let expected = compute_tail_mac(&self.key, offset, tail_bytes);
+        verify_mac_header(sig_hex, &expected, "incremental WAL tail")
+    }
+}
+
+/// Compute the `X-Horon-Signature` header value (`hmac-sha256=<hex>`) for a
+/// full `.htt` file payload.
+pub fn sign_full_hmac_sha256(key: &[u8], bytes: &[u8]) -> String {
+    format!("hmac-sha256={}", hex_encode(&compute_full_mac(key, bytes)))
+}
+
+/// Compute the `X-Horon-Signature` header value (`hmac-sha256=<hex>`) for an
+/// incremental `206` WAL tail starting at `offset`.
+pub fn sign_tail_hmac_sha256(key: &[u8], offset: u64, tail_bytes: &[u8]) -> String {
+    format!(
+        "hmac-sha256={}",
+        hex_encode(&compute_tail_mac(key, offset, tail_bytes))
+    )
+}
 
 /// Metadata returned by an HTTP `HEAD` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +162,8 @@ pub struct GetResponse {
     pub total_length: Option<u64>,
     /// Response payload bytes (empty on error statuses like `412`/`416`).
     pub body: Vec<u8>,
+    /// Optional cryptographic signature from the `X-Horon-Signature` response header.
+    pub signature: Option<String>,
 }
 
 /// Pluggable HTTP transport supporting `HEAD` and byte-range `GET`.
@@ -103,6 +201,7 @@ pub trait HttpRangeTransport {
 pub struct StdHttpTransport {
     timeout: Duration,
     max_redirects: usize,
+    max_body_bytes: usize,
     user_agent: String,
 }
 
@@ -113,11 +212,13 @@ impl Default for StdHttpTransport {
 }
 
 impl StdHttpTransport {
-    /// Create a transport with a 30-second timeout and up to 5 redirects.
+    /// Create a transport with a 30-second timeout, up to 5 redirects, and a
+    /// bounded response body ceiling ([`DEFAULT_MAX_HTTP_BODY_BYTES`]).
     pub fn new() -> Self {
         Self {
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_body_bytes: DEFAULT_MAX_HTTP_BODY_BYTES,
             user_agent: "horon-pull/1".to_string(),
         }
     }
@@ -134,6 +235,12 @@ impl StdHttpTransport {
         self
     }
 
+    /// Override the maximum accepted HTTP response body size in bytes.
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
+    }
+
     fn request_http(
         &self,
         method: &str,
@@ -143,6 +250,10 @@ impl StdHttpTransport {
         redirects_left: usize,
     ) -> HoronResult<RawHttpResponse> {
         let parsed = parse_http_url(url)?;
+        reject_crlf(&self.user_agent, "User-Agent")?;
+        if let Some(etag) = if_match {
+            reject_crlf(etag, "If-Match")?;
+        }
         let addr_str = format!("{}:{}", parsed.host_for_connect(), parsed.port);
         let addr = addr_str
             .to_socket_addrs()
@@ -202,9 +313,22 @@ impl StdHttpTransport {
             let chunked = header_value(&headers, "transfer-encoding")
                 .map(|v| v.to_ascii_lowercase().contains("chunked"))
                 .unwrap_or(false);
-            let content_length = header_value(&headers, "content-length")
-                .and_then(|v| v.parse::<usize>().ok());
-            read_http_body(&mut stream, leftover, chunked, content_length)?
+            let content_length = match header_value(&headers, "content-length") {
+                Some(v) => Some(v.parse::<u64>().map_err(|_| {
+                    HoronError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid Content-Length header '{}'", v),
+                    ))
+                })?),
+                None => None,
+            };
+            read_http_body(
+                &mut stream,
+                leftover,
+                chunked,
+                content_length,
+                self.max_body_bytes,
+            )?
         };
 
         Ok(RawHttpResponse {
@@ -223,11 +347,17 @@ impl StdHttpTransport {
     ) -> HoronResult<RawHttpResponse> {
         let mut cmd = Command::new("curl");
         cmd.arg("-sS")
+            .arg("--proto")
+            .arg("=https")
+            .arg("--proto-redir")
+            .arg("=https")
             .arg("--location")
             .arg("--max-redirs")
             .arg(self.max_redirects.to_string())
             .arg("--max-time")
             .arg(self.timeout.as_secs().max(1).to_string())
+            .arg("--max-filesize")
+            .arg(self.max_body_bytes.to_string())
             .arg("-A")
             .arg(&self.user_agent);
 
@@ -239,10 +369,11 @@ impl StdHttpTransport {
                 cmd.arg("-H").arg(format!("Range: bytes={}-", offset));
             }
             if let Some(etag) = if_match {
+                reject_crlf(etag, "If-Match")?;
                 cmd.arg("-H").arg(format!("If-Match: {}", etag));
             }
         }
-        cmd.arg(url);
+        cmd.arg("--").arg(url);
 
         let output = cmd.output().map_err(|e| {
             HoronError::Io(io::Error::new(
@@ -315,7 +446,18 @@ impl HttpRangeTransport for StdHttpTransport {
         if_match: Option<&str>,
     ) -> HoronResult<GetResponse> {
         let raw = self.dispatch("GET", url, start, if_match)?;
+        if raw.body.len() > self.max_body_bytes {
+            return Err(HoronError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "HTTP response body {} bytes exceeds limit {}",
+                    raw.body.len(),
+                    self.max_body_bytes
+                ),
+            )));
+        }
         let etag = header_value(&raw.headers, "etag").map(str::to_string);
+        let signature = header_value(&raw.headers, "x-horon-signature").map(str::to_string);
         let (content_range_start, range_total) = header_value(&raw.headers, "content-range")
             .map(parse_content_range)
             .unwrap_or((None, None));
@@ -334,6 +476,7 @@ impl HttpRangeTransport for StdHttpTransport {
             content_range_start,
             total_length,
             body: raw.body,
+            signature,
         })
     }
 }
@@ -407,6 +550,8 @@ pub struct HoronPuller<T: HttpRangeTransport = StdHttpTransport> {
     transport: T,
     last_etag: Option<String>,
     local_state: Option<LocalSyncState>,
+    verifier: Option<Box<dyn ReplicaVerifier>>,
+    require_https: bool,
 }
 
 impl HoronPuller<StdHttpTransport> {
@@ -431,7 +576,28 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
             transport,
             last_etag,
             local_state: None,
+            verifier: None,
+            require_https: false,
         }
+    }
+
+    /// Attach a cryptographic [`ReplicaVerifier`] so every full sync and
+    /// incremental WAL tail is authenticated before modifying the local file.
+    pub fn with_verifier(mut self, verifier: impl ReplicaVerifier + 'static) -> Self {
+        self.verifier = Some(Box::new(verifier));
+        self
+    }
+
+    /// Authenticate pulled snapshots and WAL tails using HMAC-SHA256 over the
+    /// `X-Horon-Signature` HTTP header.
+    pub fn with_hmac_sha256_key(self, key: impl Into<Vec<u8>>) -> Self {
+        self.with_verifier(HmacSha256Verifier::new(key))
+    }
+
+    /// When enabled, refuse to pull from non-`https://` URLs.
+    pub fn with_require_https(mut self, require_https: bool) -> Self {
+        self.require_https = require_https;
+        self
     }
 
     /// Remote URL being replicated.
@@ -451,6 +617,12 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
 
     /// Perform one incremental sync cycle against the remote URL.
     pub fn pull_once(&mut self) -> HoronResult<PullOutcome> {
+        if self.require_https && !self.url.starts_with("https://") {
+            return Err(HoronError::Config(format!(
+                "refusing non-HTTPS replication URL '{}' (require_https is enabled)",
+                self.url
+            )));
+        }
         let local_len = match fs::metadata(&self.local_path) {
             Ok(meta) if meta.len() > 0 => Some(meta.len()),
             Ok(_) => None,
@@ -495,7 +667,12 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
         match resp.status {
             412 | 416 => self.full_sync(FullSyncReason::RangeRejected),
             200 => {
-                self.install_full_bytes(&resp.body, resp.etag.or(head.etag))?;
+                let effective_etag = resp.etag.or(head.etag);
+                self.install_full_bytes(
+                    &resp.body,
+                    effective_etag,
+                    resp.signature.as_deref(),
+                )?;
                 Ok(PullOutcome::FullSync {
                     total_bytes: resp.body.len() as u64,
                     reason: FullSyncReason::ServerIgnoredRange,
@@ -509,6 +686,17 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
                 }
                 if resp.body.is_empty() {
                     return Ok(PullOutcome::UpToDate { bytes: local_len });
+                }
+
+                // Authenticate incremental tail BEFORE validating or appending.
+                if let Some(verifier) = &self.verifier {
+                    let effective_etag = resp.etag.as_deref().or(head.etag.as_deref());
+                    verifier.verify_tail(
+                        local_len,
+                        &resp.body,
+                        effective_etag,
+                        resp.signature.as_deref(),
+                    )?;
                 }
 
                 // Validate WAL framing, CRC32 checksums, and sequence
@@ -577,14 +765,22 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
                 self.url, resp.status
             ))));
         }
-        self.install_full_bytes(&resp.body, resp.etag)?;
+        self.install_full_bytes(&resp.body, resp.etag, resp.signature.as_deref())?;
         Ok(PullOutcome::FullSync {
             total_bytes: resp.body.len() as u64,
             reason,
         })
     }
 
-    fn install_full_bytes(&mut self, bytes: &[u8], etag: Option<String>) -> HoronResult<()> {
+    fn install_full_bytes(
+        &mut self,
+        bytes: &[u8],
+        etag: Option<String>,
+        signature: Option<&str>,
+    ) -> HoronResult<()> {
+        if let Some(verifier) = &self.verifier {
+            verifier.verify_full(bytes, etag.as_deref(), signature)?;
+        }
         if bytes.len() < HEADER_SIZE {
             return Err(HoronError::InvalidFormat(format!(
                 "remote response too short to be a .htt file ({} bytes)",
@@ -604,6 +800,12 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
             let mut f = File::create(&tmp)?;
             f.write_all(bytes)?;
             f.sync_all()?;
+        }
+        // Validate the entire staged `.htt` file (snapshot CRC + WAL integrity)
+        // before atomically replacing the live replica.
+        if let Err(e) = HoronReader::open_lazy(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
         fs::rename(&tmp, &self.local_path)?;
         fsync_parent_dir(&self.local_path);
@@ -839,7 +1041,18 @@ impl ParsedHttpUrl {
     }
 }
 
+fn reject_crlf(val: &str, field: &str) -> HoronResult<()> {
+    if val.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(HoronError::Config(format!(
+            "invalid control character in HTTP {}",
+            field
+        )));
+    }
+    Ok(())
+}
+
 fn parse_http_url(url: &str) -> HoronResult<ParsedHttpUrl> {
+    reject_crlf(url, "URL")?;
     let rest = url.strip_prefix("http://").ok_or_else(|| {
         HoronError::Config(format!("expected http:// URL, got '{}'", url))
     })?;
@@ -980,30 +1193,84 @@ fn read_http_body(
     stream: &mut TcpStream,
     mut leftover: Vec<u8>,
     chunked: bool,
-    content_length: Option<usize>,
+    content_length: Option<u64>,
+    max_body_bytes: usize,
 ) -> HoronResult<Vec<u8>> {
     if chunked {
-        stream.read_to_end(&mut leftover)?;
-        return decode_chunked(&leftover);
+        let mut raw = leftover;
+        // Allow small framing overhead above max_body_bytes for chunk headers.
+        let raw_cap = max_body_bytes.saturating_add(1024 * 1024);
+        read_bounded_stream(stream, &mut raw, raw_cap)?;
+        return decode_chunked(&raw, max_body_bytes);
     }
-    if let Some(len) = content_length {
+    if let Some(len_u64) = content_length {
+        if len_u64 > max_body_bytes as u64 {
+            return Err(HoronError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "HTTP Content-Length {} exceeds maximum allowed body size {}",
+                    len_u64, max_body_bytes
+                ),
+            )));
+        }
+        let len = len_u64 as usize;
         if leftover.len() >= len {
             leftover.truncate(len);
             return Ok(leftover);
         }
-        let mut body = Vec::with_capacity(len);
+        // Never pre-allocate `len` from an untrusted Content-Length header;
+        // grow only as bytes actually arrive from the socket.
+        let mut body = Vec::with_capacity(len.min(64 * 1024));
         body.extend_from_slice(&leftover);
-        let remaining = len - body.len();
-        let mut rest = vec![0u8; remaining];
-        stream.read_exact(&mut rest)?;
-        body.extend_from_slice(&rest);
+        let remaining = (len - body.len()) as u64;
+        stream.take(remaining).read_to_end(&mut body)?;
+        if body.len() != len {
+            return Err(HoronError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated HTTP body: Content-Length {} but received {} bytes",
+                    len,
+                    body.len()
+                ),
+            )));
+        }
         return Ok(body);
     }
-    stream.read_to_end(&mut leftover)?;
+    read_bounded_stream(stream, &mut leftover, max_body_bytes)?;
     Ok(leftover)
 }
 
-fn decode_chunked(raw: &[u8]) -> HoronResult<Vec<u8>> {
+fn read_bounded_stream<R: Read>(
+    stream: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> HoronResult<()> {
+    if buf.len() > max_bytes {
+        return Err(HoronError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("HTTP body exceeds maximum allowed size {}", max_bytes),
+        )));
+    }
+    let allowed = (max_bytes - buf.len()) as u64;
+    let mut chunk = [0u8; 64 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        read_total = read_total.saturating_add(n as u64);
+        if read_total > allowed {
+            return Err(HoronError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("HTTP body exceeds maximum allowed size {}", max_bytes),
+            )));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn decode_chunked(raw: &[u8], max_body_bytes: usize) -> HoronResult<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < raw.len() {
@@ -1023,14 +1290,29 @@ fn decode_chunked(raw: &[u8]) -> HoronResult<Vec<u8>> {
         if chunk_len == 0 {
             break;
         }
-        if pos + chunk_len > raw.len() {
+        if out.len().checked_add(chunk_len).map_or(true, |n| n > max_body_bytes) {
+            return Err(HoronError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "chunked HTTP body exceeds maximum allowed size {}",
+                    max_body_bytes
+                ),
+            )));
+        }
+        let end = pos.checked_add(chunk_len).ok_or_else(|| {
+            HoronError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP chunk length overflow",
+            ))
+        })?;
+        if end > raw.len() {
             return Err(HoronError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "truncated HTTP chunked body",
             )));
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len;
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end;
         if raw.get(pos..pos + 2) == Some(b"\r\n") {
             pos += 2;
         }
@@ -1115,6 +1397,234 @@ fn parse_curl_output(raw: &[u8], head_only: bool) -> HoronResult<RawHttpResponse
     })
 }
 
+// ---------------------------------------------------------------------------
+// Zero-dependency FIPS 180-4 SHA-256 + RFC 2104 HMAC-SHA256
+// ---------------------------------------------------------------------------
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) << 3);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: [u8; 64] = data[..64].try_into().unwrap();
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bits = self.total_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(key);
+        k_block[..32].copy_from_slice(&h.finalize());
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    for p in parts {
+        inner.update(p);
+    }
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
+    outer.finalize()
+}
+
+fn compute_full_mac(key: &[u8], bytes: &[u8]) -> [u8; 32] {
+    hmac_sha256(key, &[b"horon-full-v1:", bytes])
+}
+
+fn compute_tail_mac(key: &[u8], offset: u64, tail_bytes: &[u8]) -> [u8; 32] {
+    let off_le = offset.to_le_bytes();
+    hmac_sha256(key, &[b"horon-tail-v1:", &off_le, tail_bytes])
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(b[i * 2])?;
+        let lo = hex_nibble(b[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn verify_mac_header(header_val: &str, expected: &[u8; 32], context: &str) -> HoronResult<()> {
+    let trimmed = header_val.trim();
+    let hex_part = trimmed
+        .strip_prefix("hmac-sha256=")
+        .or_else(|| trimmed.strip_prefix("HMAC-SHA256="))
+        .unwrap_or(trimmed);
+    let provided = hex_decode_32(hex_part).ok_or_else(|| {
+        HoronError::InvalidFormat(format!(
+            "malformed X-Horon-Signature header for {}",
+            context
+        ))
+    })?;
+    if !ct_eq_32(&provided, expected) {
+        return Err(HoronError::InvalidFormat(format!(
+            "X-Horon-Signature authentication failed for {}",
+            context
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1150,7 +1660,17 @@ mod tests {
     #[test]
     fn decode_chunked_roundtrip() {
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        assert_eq!(decode_chunked(raw).unwrap(), b"hello world");
+        assert_eq!(decode_chunked(raw, DEFAULT_MAX_HTTP_BODY_BYTES).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn hmac_sha256_rfc4231_case2() {
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac = hmac_sha256(b"Jefe", &[b"what do ya want for nothing?"]);
+        assert_eq!(
+            hex_encode(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
     }
 
     #[test]
