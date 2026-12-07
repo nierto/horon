@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.18.2 - 2026-12-07
+
+### Security & Durability
+
+- **WAL write-ahead rollback:** disk WAL append now commits before updating in-memory state, preventing silent post-`EFBIG` data loss on reopen (audit #16).
+- **Mid-WAL corruption detection:** mid-log CRC mismatches now return an explicit corruption error instead of silently truncating valid trailing commits as a torn tail (audit #17).
+- **Bounded zstd decompression:** caps snapshot/WAL decompression expansion to reject tiny zstd memory bombs (audit M3).
+- **Crafted header validation:** rejects malformed headers/bounds without panicking (audit M4).
+- **HTTP pull hardening & replication authenticity:** caps `Content-Length` allocations, rejects CRLF header injection, and adds `ReplicaVerifier` / `HmacSha256Verifier` authenticity checks (audit M1, M2).
+
+### Changed
+
+- **`horon-engine` 0.11.1 → 0.11.2 & `g_math` 0.7.7 → 0.7.8:** zero `.htt` format break; all conformance corpus files remain byte-identical.
+
 ## 0.18.1 - 2026-12-05
 
 ### Changed
