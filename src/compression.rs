@@ -17,10 +17,10 @@ pub fn compress(data: &[u8], algo: u8) -> HoronResult<Vec<u8>> {
 }
 
 /// Maximum decompression expansion ratio (decompressed / compressed) permitted
-/// above the small-payload floor. Blocks crafted zstd bombs (e.g. a 2 KB file
-/// expanding to hundreds of megabytes) while leaving huge headroom for real
-/// sparse `.htt` snapshots (~100-200x).
-const MAX_EXPANSION_RATIO: usize = 1024;
+/// above the small-payload floor. Blocks crafted zstd bombs (e.g. a 270 KB file
+/// expanding to hundreds of megabytes) while leaving generous headroom for real
+/// sparse `.htt` snapshots (~50-200x).
+const MAX_EXPANSION_RATIO: usize = 256;
 
 /// Small-payload floor for snapshot decompression (4 MiB): small legitimate
 /// snapshots with zero-filled semantic tails never trip the ratio cap.

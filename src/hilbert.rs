@@ -107,7 +107,7 @@ impl HilbertMapper {
     // Skilling algorithm: axes ↔ Hilbert index
     // -----------------------------------------------------------------------
 
-    fn axes_to_hilbert(&self, axes: &mut Vec<u32>) -> HilbertIndex {
+    fn axes_to_hilbert(&self, axes: &mut [u32]) -> HilbertIndex {
         let n = self.dims;
         let b = self.bits;
 
@@ -142,8 +142,8 @@ impl HilbertMapper {
             }
             q >>= 1;
         }
-        for i in 0..n {
-            axes[i] ^= t;
+        for axis in axes.iter_mut().take(n) {
+            *axis ^= t;
         }
 
         // --- Interleave bits into Hilbert index ---
@@ -192,9 +192,9 @@ impl HilbertMapper {
     fn interleave(&self, axes: &[u32]) -> HilbertIndex {
         let mut index: u128 = 0;
         for bit in (0..self.bits).rev() {
-            for dim in 0..self.dims {
+            for &axis in axes.iter().take(self.dims) {
                 index <<= 1;
-                if axes[dim] & (1 << bit) != 0 {
+                if axis & (1 << bit) != 0 {
                     index |= 1;
                 }
             }

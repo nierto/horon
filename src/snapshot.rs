@@ -264,11 +264,49 @@ pub(crate) fn write_snapshot_with_raw_len<W: Write>(
     Ok(raw.len())
 }
 
+/// Conservative lower bound on per-node in-memory overhead across `NodeEntry`
+/// and `Store` (maps, signatures, hyperbolic point). Used to
+/// prevent small crafted files with huge node counts or quantized tails from
+/// expanding into multi-gigabyte allocations.
+pub(crate) const MIN_IN_MEMORY_NODE_OVERHEAD: usize = 256;
+
+/// Maximum ratio of estimated decoded in-memory bytes to on-disk bytes above
+/// [`MIN_DECODED_MEMORY_BUDGET`].
+pub(crate) const MAX_DECODED_MEMORY_RATIO: usize = 256;
+
+/// Small-file floor for the decoded in-memory budget (32 MiB) so legitimate
+/// small files with zero-padded or quantized semantic tails never trip the cap.
+pub(crate) const MIN_DECODED_MEMORY_BUDGET: usize = 32 * 1024 * 1024;
+
+/// Compute the maximum estimated in-memory footprint permitted when decoding a
+/// section of `on_disk_bytes` bytes.
+pub(crate) fn decoded_memory_budget(on_disk_bytes: usize) -> usize {
+    MIN_DECODED_MEMORY_BUDGET
+        .max(on_disk_bytes.saturating_mul(MAX_DECODED_MEMORY_RATIO))
+        .min(MAX_SNAPSHOT_BYTES)
+}
+
+/// Estimate the in-memory footprint of one decoded [`NodeEntry`] once loaded.
+pub(crate) fn estimate_entry_memory(entry: &NodeEntry) -> usize {
+    let meta_bytes: usize = entry
+        .metadata
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(48))
+        .sum();
+    MIN_IN_MEMORY_NODE_OVERHEAD
+        .saturating_add(entry.key.len())
+        .saturating_add(entry.data.len())
+        .saturating_add(meta_bytes)
+        .saturating_add(entry.semantic_coords.len())
+}
+
 /// Read a snapshot section, returning all node entries.
 ///
 /// `with_crc` must match the file's format version (v2+ carries a trailing
-/// CRC32 of the raw entry bytes). Length fields are bounds-checked so a
-/// corrupt file produces a clean error instead of a huge allocation.
+/// CRC32 of the raw entry bytes). Length fields, node counts, decoded memory
+/// amplification, and exact trailing-byte consumption are all validated so a
+/// corrupt or hostile file produces a clean error instead of silent entry loss
+/// or multi-gigabyte allocation.
 pub fn read_snapshot<R: Read>(
     r: &mut R,
     compressed: bool,
@@ -287,14 +325,15 @@ pub fn read_snapshot<R: Read>(
         )));
     }
 
-    // snap_node_count — each serialized entry is at least 8 bytes, so a
-    // count that implies more entries than the section can hold is corrupt.
+    // snap_node_count — each serialized entry is at least 8 + disk_bytes bytes,
+    // so a count that implies more entries than the section can hold is corrupt.
     r.read_exact(&mut buf4)?;
     let snap_node_count = u32::from_le_bytes(buf4) as usize;
-    if snap_node_count > snap_byte_len / 8 + 1 {
+    let min_disk_entry = 8usize.saturating_add(layout.disk_bytes());
+    if snap_node_count > snap_byte_len / min_disk_entry + 1 {
         return Err(HoronError::InvalidFormat(format!(
-            "snapshot node count {} impossible for {} section bytes",
-            snap_node_count, snap_byte_len
+            "snapshot node count {} impossible for {} section bytes (min entry {} bytes)",
+            snap_node_count, snap_byte_len, min_disk_entry
         )));
     }
 
@@ -320,7 +359,8 @@ pub fn read_snapshot<R: Read>(
         return Ok(Vec::new());
     }
 
-    let raw_data = if compressed {
+    let min_entry_mem = MIN_IN_MEMORY_NODE_OVERHEAD.saturating_add(layout.mem_bytes());
+    let (raw_data, memory_budget) = if compressed {
         // Read compressed_len + compressed_data
         r.read_exact(&mut buf4)?;
         let compressed_len = u32::from_le_bytes(buf4) as usize;
@@ -328,6 +368,25 @@ pub fn read_snapshot<R: Read>(
             return Err(HoronError::InvalidFormat(format!(
                 "snapshot compressed length {} exceeds maximum {} — corrupt length field",
                 compressed_len, MAX_SNAPSHOT_BYTES
+            )));
+        }
+        let budget = decoded_memory_budget(compressed_len);
+        // Reject zstd expansion bombs and impossible decoded-memory
+        // amplification BEFORE reading or decompressing a single byte.
+        if snap_byte_len > budget {
+            return Err(HoronError::CompressionError(format!(
+                "snapshot decompressed length {} exceeds budget {} for {} compressed bytes",
+                snap_byte_len, budget, compressed_len
+            )));
+        }
+        if snap_node_count.saturating_mul(min_entry_mem) > budget {
+            return Err(HoronError::InvalidFormat(format!(
+                "snapshot decoded memory estimate exceeds budget {} bytes (nodes={}, raw_len={}, compressed_len={}, sem_mem={})",
+                budget,
+                snap_node_count,
+                snap_byte_len,
+                compressed_len,
+                layout.mem_bytes()
             )));
         }
         let compressed =
@@ -347,9 +406,22 @@ pub fn read_snapshot<R: Read>(
                 snap_byte_len
             )));
         }
-        raw
+        (raw, budget)
     } else {
-        crate::format::read_bounded_vec(r, snap_byte_len, "snapshot section")?
+        let budget = decoded_memory_budget(snap_byte_len);
+        if snap_node_count.saturating_mul(min_entry_mem) > budget {
+            return Err(HoronError::InvalidFormat(format!(
+                "snapshot decoded memory estimate exceeds budget {} bytes (nodes={}, raw_len={}, sem_mem={})",
+                budget,
+                snap_node_count,
+                snap_byte_len,
+                layout.mem_bytes()
+            )));
+        }
+        (
+            crate::format::read_bounded_vec(r, snap_byte_len, "snapshot section")?,
+            budget,
+        )
     };
 
     if with_crc {
@@ -367,8 +439,28 @@ pub fn read_snapshot<R: Read>(
 
     let mut cursor = Cursor::new(&raw_data);
     let mut entries = Vec::with_capacity(snap_node_count.min(4096));
+    let mut used_mem = 0usize;
     for _ in 0..snap_node_count {
-        entries.push(NodeEntry::read_from(&mut cursor, layout)?);
+        let entry = NodeEntry::read_from(&mut cursor, layout)?;
+        used_mem = used_mem.saturating_add(estimate_entry_memory(&entry));
+        if used_mem > memory_budget {
+            return Err(HoronError::InvalidFormat(format!(
+                "snapshot decoded memory ({} bytes) exceeds budget ({} bytes)",
+                used_mem, memory_budget
+            )));
+        }
+        entries.push(entry);
+    }
+
+    // Seal snapshot header against silent entry loss: if `snap_node_count` was
+    // tampered downward outside the CRC, `raw_data` will still have unconsumed
+    // trailing entry bytes here.
+    if (cursor.position() as usize) != raw_data.len() {
+        return Err(HoronError::InvalidFormat(format!(
+            "snapshot section has {} unconsumed trailing bytes after decoding {} entries (possible snapshot header tamper)",
+            raw_data.len().saturating_sub(cursor.position() as usize),
+            snap_node_count
+        )));
     }
 
     Ok(entries)

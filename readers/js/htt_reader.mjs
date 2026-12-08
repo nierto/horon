@@ -275,6 +275,11 @@ function parseSnapshotEntries(body, count, header) {
     const semantic = readSemantic(cur, header);
     nodes.push({ key, data, meta, internalMeta, semantic });
   }
+  if (cur.pos !== body.length) {
+    throw new HttError(
+      `snapshot has ${body.length - cur.pos} unconsumed trailing bytes after decoding ${count} entries`,
+    );
+  }
   return nodes;
 }
 
@@ -419,11 +424,21 @@ export async function parseHtt(bytes, options = {}) {
   // --- snapshot (spec §3) ---
   const snapByteLen = cur.u32();
   const snapNodeCount = cur.u32();
+  if (snapNodeCount !== header.nodeCount) {
+    throw new HttError(
+      `snapshot node count ${snapNodeCount} does not match header node_count ${header.nodeCount}`,
+    );
+  }
 
   let body;
   if (header.compressed && snapByteLen > 0) {
     const frame = cur.take(cur.u32());
     body = await decompress(frame, header.algorithm ?? "zstd");
+    if (body.length !== snapByteLen) {
+      throw new HttError(
+        `snapshot decompressed to ${body.length} bytes, header declared ${snapByteLen}`,
+      );
+    }
   } else {
     body = cur.take(snapByteLen);
   }

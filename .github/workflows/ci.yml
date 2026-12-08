@@ -43,6 +43,10 @@ jobs:
         with:
           workspaces: horon
 
+      - name: Clippy (all targets & features, warnings are errors)
+        working-directory: horon
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
       - name: Test (full sweep — CI env enables dense corruption/truncation loops)
         working-directory: horon
         run: cargo test --features import
@@ -50,6 +54,32 @@ jobs:
       - name: Determinism gate (explicit, for visibility in the job log)
         working-directory: horon
         run: cargo test --test determinism -- --nocapture
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout horon
+        uses: actions/checkout@v4
+        with:
+          path: horon
+
+      - name: Checkout horon-engine (sibling path dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: nierto/horon-engine
+          path: horon-engine
+
+      - name: Rust MSRV toolchain (1.89.0)
+        uses: dtolnay/rust-toolchain@1.89.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: horon
+
+      - name: Verify MSRV compilation and tests
+        working-directory: horon
+        run: cargo test --lib
 
   readers:
     runs-on: ubuntu-latest

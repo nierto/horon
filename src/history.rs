@@ -43,6 +43,7 @@ use crate::error::{HoronError, HoronResult};
 use crate::format::{
     ALGO_ZSTD, DIM_USER_DEFINED_START, EPOCH_FLAG_RESTAMP, EPOCH_FLAG_SPECULATIVE,
     FLAG_MEANING_ADDRESSED, HEADER_SIZE, HIST_FLAG_GACL, HIST_FLAG_QUANTIZED, HIST_HEADER_SIZE,
+    WAL_BLOCK_SIZE,
     HIST_MAGIC, HIST_VERSION, HIST_VERSION_QUANTIZED, MAX_HIST_BYTES,
 };
 use crate::header::GeoHeader;
@@ -281,8 +282,27 @@ fn read_segment(path: &Path, expected: SemLayout) -> HoronResult<(u32, u32, Vec<
 
     let mut entries = Vec::new();
     let mut cursor = std::io::Cursor::new(&raw);
-    while let Some(entry) = WalEntry::read_from(&mut cursor, &layout)? {
-        entries.push(entry);
+    while (cursor.position() as usize) < raw.len() {
+        match WalEntry::read_from_detailed(&mut cursor, &layout) {
+            crate::wal::WalReadStatus::Valid(entry) => entries.push(entry),
+            crate::wal::WalReadStatus::CleanEof => break,
+            crate::wal::WalReadStatus::BadCrc { seq } => {
+                return Err(HoronError::CorruptedWalEntry {
+                    seq,
+                    message: format!(
+                        "CRC mismatch inside history segment {}",
+                        path.display()
+                    ),
+                });
+            }
+            crate::wal::WalReadStatus::Truncated => {
+                return Err(HoronError::InvalidFormat(format!(
+                    "{}: truncated WAL entry inside history segment",
+                    path.display()
+                )));
+            }
+            crate::wal::WalReadStatus::Invalid(e) => return Err(e),
+        }
     }
     Ok((first_seq, end_seq, entries))
 }
@@ -414,6 +434,12 @@ impl HoronHistory {
         let snap_byte_len = u32::from_le_bytes(buf4) as u64;
         file.read_exact(&mut buf4)?;
         let node_count = u32::from_le_bytes(buf4);
+        if node_count != header.node_count {
+            return Err(HoronError::InvalidFormat(format!(
+                "snapshot node count {} does not match header node_count {}",
+                node_count, header.node_count
+            )));
+        }
         if node_count > 0 && header.compression_enabled() {
             file.read_exact(&mut buf4)?;
             let comp_len = u32::from_le_bytes(buf4) as u64;
@@ -425,25 +451,103 @@ impl HoronHistory {
             file.seek(SeekFrom::Current(4))?; // snapshot CRC
         }
 
-        // Live WAL entries (EOF/torn-tolerant, like recovery).
+        // Live WAL entries (strict against mid-WAL corruption, torn-tail tolerant at EOF).
+        let file_len = file.metadata()?.len();
         let (_count, wal_base_seq) = wal::read_wal_header(&mut file)?;
         let mut merged: BTreeMap<u32, WalEntry> = BTreeMap::new();
         if header.wal_compressed() {
             let algo = header.compression_algo();
-            while let Ok(Some((block, n))) = wal::read_wal_block(&mut file, algo) {
-                let mut cursor = std::io::Cursor::new(&block);
-                for _ in 0..n {
-                    match WalEntry::read_from(&mut cursor, &layout) {
-                        Ok(Some(e)) => {
+            'hist_blocks: loop {
+                let block_start = file.stream_position()?;
+                if block_start >= file_len {
+                    break;
+                }
+                match wal::read_wal_block_detailed(&mut file, algo) {
+                    wal::WalBlockReadStatus::CleanEof => break,
+                    wal::WalBlockReadStatus::Valid {
+                        decompressed: block,
+                        entry_count: n,
+                    } => {
+                        let more_follows = file.stream_position()? < file_len;
+                        let mut cursor = std::io::Cursor::new(&block);
+                        let mut batch = Vec::with_capacity((n as usize).min(WAL_BLOCK_SIZE));
+                        for _ in 0..n {
+                            match WalEntry::read_from_detailed(&mut cursor, &layout) {
+                                wal::WalReadStatus::Valid(e) => batch.push(e),
+                                wal::WalReadStatus::BadCrc { seq } => {
+                                    if more_follows {
+                                        return Err(HoronError::CorruptedWalEntry {
+                                            seq,
+                                            message: "mid-WAL CRC mismatch in live WAL block".into(),
+                                        });
+                                    }
+                                    break 'hist_blocks;
+                                }
+                                wal::WalReadStatus::CleanEof | wal::WalReadStatus::Truncated => {
+                                    if more_follows {
+                                        return Err(HoronError::InvalidFormat(
+                                            "mid-WAL truncated entry in live WAL block".into(),
+                                        ));
+                                    }
+                                    break 'hist_blocks;
+                                }
+                                wal::WalReadStatus::Invalid(e) => {
+                                    if more_follows {
+                                        return Err(e);
+                                    }
+                                    break 'hist_blocks;
+                                }
+                            }
+                        }
+                        for e in batch {
                             merged.entry(e.seq).or_insert(e);
                         }
-                        _ => break,
+                    }
+                    wal::WalBlockReadStatus::Truncated => break,
+                    wal::WalBlockReadStatus::InvalidHeader => {
+                        if file.stream_position()? < file_len {
+                            return Err(HoronError::InvalidFormat(
+                                "corrupt live WAL block header before EOF".into(),
+                            ));
+                        }
+                        break;
+                    }
+                    wal::WalBlockReadStatus::DecompressFailed { error } => {
+                        if file.stream_position()? < file_len {
+                            return Err(error);
+                        }
+                        break;
                     }
                 }
             }
         } else {
-            while let Ok(Some(e)) = WalEntry::read_from(&mut file, &layout) {
-                merged.entry(e.seq).or_insert(e);
+            loop {
+                let entry_start = file.stream_position()?;
+                if entry_start >= file_len {
+                    break;
+                }
+                match WalEntry::read_from_detailed(&mut file, &layout) {
+                    wal::WalReadStatus::CleanEof => break,
+                    wal::WalReadStatus::Valid(e) => {
+                        merged.entry(e.seq).or_insert(e);
+                    }
+                    wal::WalReadStatus::Truncated => break,
+                    wal::WalReadStatus::BadCrc { seq } => {
+                        if file.stream_position()? < file_len {
+                            return Err(HoronError::CorruptedWalEntry {
+                                seq,
+                                message: "mid-WAL CRC mismatch in live WAL".into(),
+                            });
+                        }
+                        break;
+                    }
+                    wal::WalReadStatus::Invalid(e) => {
+                        if file.stream_position()? < file_len {
+                            return Err(e);
+                        }
+                        break;
+                    }
+                }
             }
         }
 

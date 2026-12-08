@@ -172,12 +172,12 @@ impl LabelEncoder {
         for &label in labels {
             let v = self.encode_taxonomy(label)?;
             for (acc, x) in sum.iter_mut().zip(v.iter()) {
-                *acc = *acc + *x;
+                *acc += *x;
             }
         }
         let inv_n = FixedPoint::from_int(1) / FixedPoint::from_int(labels.len() as i32);
         for acc in &mut sum {
-            *acc = *acc * inv_n;
+            *acc *= inv_n;
         }
         Ok(sum)
     }

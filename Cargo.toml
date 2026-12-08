@@ -1,7 +1,8 @@
 [package]
 name = "horon"
-version = "0.18.2"
+version = "0.19.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Horon - deterministic hierarchical data store in a single .htt file, with WAL durability, compression, and geometric access control"
 authors = ["Niels Erik Toren"]
 license = "Apache-2.0"
@@ -27,7 +28,7 @@ include = [
 [dependencies]
 # Core data structure (path dep until horon-engine publishes; the version
 # field is what crates.io resolves after `cargo publish`)
-horon-engine = { path = "../horon-engine", version = "0.11.2" }
+horon-engine = { path = "../horon-engine", version = "0.12.0" }
 
 # Fixed-point arithmetic
 g_math = "0.7.8"
@@ -37,6 +38,9 @@ zstd = "0.13"
 
 # CRC32 checksums
 crc32fast = "1.4"
+
+# Constant-time RFC 8032 Ed25519 signature verification for signed replication
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 
 # Logging
 log = "0.4"

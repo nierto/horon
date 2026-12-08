@@ -22,7 +22,7 @@ use crate::format::*;
 use crate::gacl::{Credentials, NodeAccessBands};
 use crate::header::GeoHeader;
 use crate::hilbert::HilbertMapper;
-use crate::partial::SnapView;
+use crate::partial::{HilbertFn, SnapView};
 use crate::quant::SemLayout;
 use crate::snapshot::{self, NodeEntry};
 use crate::wal::{self, WalEntry, WalPayload};
@@ -73,7 +73,7 @@ pub enum AutoCompactMode {
 }
 
 /// Durability mode for WAL writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DurabilityMode {
     /// Flush + fsync after EVERY append, overriding any batch configuration
     /// (safest, ~1–5ms per write). For financial / audit-critical data.
@@ -89,6 +89,7 @@ pub enum DurabilityMode {
     /// loading N nodes costs ≥N fsyncs (~ms each) — often minutes for 100k+
     /// nodes, dwarfing the actual in-memory work. Use `Relaxed` (below) or a
     /// large `wal_batch_size` for bulk imports.
+    #[default]
     Batched,
     /// Never fsync — relies on the OS page cache. Survives process kills
     /// but NOT power loss.
@@ -99,12 +100,6 @@ pub enum DurabilityMode {
     /// This is what makes a large meaning-addressed build fast (see
     /// `examples/scan_counts.rs`).
     Relaxed,
-}
-
-impl Default for DurabilityMode {
-    fn default() -> Self {
-        Self::Batched
-    }
 }
 
 /// WAL history retention across compaction (temporal epochs — see
@@ -382,14 +377,13 @@ impl WalWriter {
     /// Roll back both on-disk bytes/header and in-memory WAL state to `cp`.
     fn rollback_to(&mut self, cp: WalCheckpoint) {
         let _ = self.file.set_len(cp.file_pos);
-        if self.entry_count != cp.entry_count {
-            if self
+        if self.entry_count != cp.entry_count
+            && self
                 .file
                 .seek(SeekFrom::Start(self.wal_data_offset - WAL_HEADER_SIZE as u64))
                 .is_ok()
-            {
-                let _ = wal::write_wal_header(&mut self.file, cp.entry_count, self.wal_base_seq);
-            }
+        {
+            let _ = wal::write_wal_header(&mut self.file, cp.entry_count, self.wal_base_seq);
         }
         let _ = self.file.seek(SeekFrom::Start(cp.file_pos));
         if self.durability != DurabilityMode::Relaxed {
@@ -425,15 +419,12 @@ impl WalWriter {
         })?;
         // The on-disk sequence number is a u32. Fail loudly before any entry
         // would use or wrap past u32::MAX.
-        match self.next_seq.checked_add(count_u32) {
-            Some(end_seq) if end_seq <= u32::MAX && self.next_seq < u32::MAX => {}
-            _ => {
-                return Err(HoronError::InvalidOperation(
-                    "WAL sequence space exhausted (u32 seq at its maximum); \
-                     rebuild the file to reset the sequence"
-                        .to_string(),
-                ));
-            }
+        if self.next_seq == u32::MAX || self.next_seq.checked_add(count_u32).is_none() {
+            return Err(HoronError::InvalidOperation(
+                "WAL sequence space exhausted (u32 seq at its maximum); \
+                 rebuild the file to reset the sequence"
+                    .to_string(),
+            ));
         }
 
         // Pre-serialize every entry before mutating WalWriter state or disk.
@@ -692,6 +683,23 @@ impl Horon {
     ) -> FixedPoint {
         Store::semantic_distance(coords_a, coords_b, dim_range)
     }
+
+    /// Read-only deep structural and checksum verification of a `.htt` file.
+    ///
+    /// Never modifies the file on disk. See [`crate::fsck::fsck_file`].
+    pub fn fsck<P: AsRef<Path>>(path: P) -> HoronResult<crate::fsck::FsckReport> {
+        crate::fsck::fsck_file(path)
+    }
+
+    /// Non-destructively salvage a damaged `.htt` file into a fresh, compacted,
+    /// verified `.htt` file at `dst`. Never modifies `src`.
+    /// See [`crate::fsck::repair_file`].
+    pub fn repair<P: AsRef<Path>, Q: AsRef<Path>>(
+        src: P,
+        dst: Q,
+    ) -> HoronResult<crate::fsck::RepairReport> {
+        crate::fsck::repair_file(src, dst)
+    }
 }
 
 /// The shared state behind [`Horon`]. All operations live here; `Horon`
@@ -872,6 +880,14 @@ fn semantic_distance_sq_with_scratch(
 /// Compute the global-bounds Hilbert address of a semantic coordinate
 /// vector (user dims 16+, capped at 8 axes, 12 bits per axis). This is THE
 /// meaning→location function of format v3.
+pub(crate) fn global_hilbert_for_repair(
+    sem: &[u8],
+    semantic_dims: usize,
+    bounds: (FixedPoint, FixedPoint),
+) -> u128 {
+    global_hilbert(sem, semantic_dims, bounds)
+}
+
 fn global_hilbert(sem: &[u8], semantic_dims: usize, bounds: (FixedPoint, FixedPoint)) -> u128 {
     hilbert_from_values(&decode_user_dims(sem, semantic_dims), bounds)
 }
@@ -927,7 +943,7 @@ impl HoronCore {
                 )));
             }
             let (lo, hi) = config.semantic_bounds;
-            if !(hi > lo) || !lo.to_f64().is_finite() || !hi.to_f64().is_finite() {
+            if hi <= lo || !lo.to_f64().is_finite() || !hi.to_f64().is_finite() {
                 return Err(HoronError::Config(
                     "semantic_bounds must satisfy max > min".into(),
                 ));
@@ -981,9 +997,9 @@ impl HoronCore {
         // Bound magnitude to ±1e15 so FixedPoint::from_f64 and `hi - lo`
         // stay comfortably inside Q64.64 without overflowing.
         const MAX_BOUND_MAG: f64 = 1e15;
-        if !(hi > lo)
-            || !lo.is_finite()
+        if !lo.is_finite()
             || !hi.is_finite()
+            || hi <= lo
             || lo.abs() > MAX_BOUND_MAG
             || hi.abs() > MAX_BOUND_MAG
         {
@@ -1147,6 +1163,13 @@ impl HoronCore {
         let snap_entries = {
             let mut entries =
                 snapshot::read_snapshot(&mut file, compressed, &layout, snapshot_has_crc)?;
+            if entries.len() != header.node_count as usize {
+                return Err(HoronError::InvalidFormat(format!(
+                    "snapshot node count {} does not match header node_count {}",
+                    entries.len(),
+                    header.node_count
+                )));
+            }
             // Meaning-addressed files store entries in pure Hilbert order;
             // Sarkar replay needs parents before children, so restore depth
             // order in memory (child_index metadata makes the rest
@@ -1295,6 +1318,12 @@ impl HoronCore {
         }
         file.read_exact(&mut b4)?;
         let node_count = u32::from_le_bytes(b4) as usize;
+        if node_count != header.node_count as usize {
+            return Err(HoronError::InvalidFormat(format!(
+                "snapshot node count {} does not match header node_count {}",
+                node_count, header.node_count
+            )));
+        }
         if node_count > snap_byte_len / 8 + 1 {
             return Err(HoronError::InvalidFormat(format!(
                 "snapshot node count {} impossible for {} section bytes",
@@ -1345,7 +1374,7 @@ impl HoronCore {
 
         // Structural scan → index (+ Hilbert addresses for v3 files).
         let hilbert_fn;
-        let hilbert_of: Option<&dyn Fn(&[u8]) -> u128> = match ma_bounds {
+        let hilbert_of: Option<HilbertFn<'_>> = match ma_bounds {
             Some(b) => {
                 // The scan hands the ON-DISK tail; decode quantized tails to
                 // full width so the Hilbert pipeline sees canonical bytes.
@@ -2063,8 +2092,16 @@ impl HoronCore {
         }
         let _guard = CompactGuard(&self.compacting);
 
+        // Hold `self.wal` continuously across key collection, GACL checks,
+        // live removal, snapshot rewrite, and atomic swap so NO concurrent
+        // writer can slip in between removal and compaction or introduce WAL
+        // sequence gaps when purged entries are removed.
+        // Lock hierarchy preserved: compacting -> wal -> view -> tombstones -> store.
+        let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+        wal.flush_pending()?;
+
         // Collect all live matching keys across overlay store + partial snapshot
-        // and verify GACL write permissions before mutating anything.
+        // and verify GACL write permissions BEFORE mutating anything.
         let mut live_keys: Vec<String> = self
             .store
             .list("/")?
@@ -2095,39 +2132,37 @@ impl HoronCore {
             self.check_write(k)?;
         }
 
-        // Remove live matching keys under WAL lock (no OP_DELETE appended — we
-        // immediately rewrite the whole file without these keys).
+        // Remove live matching keys under the held WAL lock (no OP_DELETE
+        // appended — we immediately rewrite the whole file without these keys).
         let mut removed_live = 0usize;
-        {
-            let _wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(p) = &self.partial {
-                let view = p.view.read().unwrap_or_else(|e| e.into_inner());
-                let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
-                for k in &live_keys {
-                    let mut existed = false;
-                    if self.store.exists(k) {
-                        let _ = self.store.remove(k);
-                        existed = true;
-                    }
-                    if view.by_key.contains_key(k) && tombs.insert(k.clone()) {
-                        existed = true;
-                    }
-                    if existed {
-                        removed_live += 1;
-                    }
+        if let Some(p) = &self.partial {
+            let view = p.view.read().unwrap_or_else(|e| e.into_inner());
+            let mut tombs = p.tombstones.write().unwrap_or_else(|e| e.into_inner());
+            for k in &live_keys {
+                let mut existed = false;
+                if self.store.exists(k) {
+                    let _ = self.store.remove(k);
+                    existed = true;
                 }
-            } else {
-                for k in &live_keys {
-                    if self.store.remove(k).is_ok() {
-                        removed_live += 1;
-                    }
+                if view.by_key.contains_key(k) && tombs.insert(k.clone()) {
+                    existed = true;
+                }
+                if existed {
+                    removed_live += 1;
+                }
+            }
+        } else {
+            for k in &live_keys {
+                if self.store.remove(k).is_ok() {
+                    removed_live += 1;
                 }
             }
         }
 
-        // Compact the main file, filtering purged keys out of both any newly
-        // archived history segment and any concurrent WAL tail.
-        self.compact_inner_filtered(Some(&should_purge))?;
+        // Rewrite the main file under the STILL-HELD WAL lock, guaranteeing
+        // zero concurrent WAL tail entries, zero sequence gaps, and zero
+        // re-inserted purged keys before the atomic swap.
+        self.compact_under_held_wal(&mut wal, Some(&should_purge))?;
 
         // Scrub all existing history sidecars (`<file>.hNNNNNN`) so no erased
         // bytes remain in cold history either.
@@ -2150,10 +2185,12 @@ impl HoronCore {
             let tombs = p.tombstones.read().unwrap_or_else(|e| e.into_inner());
             for loc in &view.entries {
                 if should_purge(&loc.key) && !tombs.contains(&loc.key) {
-                    residual_bytes += loc.key.len() + loc.len as usize;
+                    residual_bytes += loc.key.len() + loc.len;
                 }
             }
         }
+
+        drop(wal);
 
         Ok(PurgeReport {
             removed_live,
@@ -2598,6 +2635,52 @@ impl HoronCore {
         })
     }
 
+    /// Execute a two-stage stratified geometric query (Stage-1 exact
+    /// categorical predicates + Stage-2 deterministic Q64.64 asymmetric
+    /// weighted shortfall quasimetric + replayable SHA3-256 receipt).
+    ///
+    /// When GACL is active, unauthorized nodes are filtered out *before*
+    /// candidate hashing or scoring so restricted keys never leak through
+    /// results or receipt digests.
+    pub fn query_stratified(
+        &self,
+        query: &horon_engine::StratifiedQuery,
+    ) -> HoronResult<horon_engine::StratifiedQueryResponse> {
+        if self.partial.is_some() {
+            return Err(HoronError::InvalidOperation(
+                "query_stratified is not yet supported in partial_reads mode".into(),
+            ));
+        }
+        if !self.gacl_active() {
+            return Ok(self.store.query_stratified(query)?);
+        }
+        Ok(self
+            .store
+            .query_stratified_filtered(query, |k| self.check_read(k).is_ok())?)
+    }
+
+    /// Compute the exact multi-objective Pareto non-dominated frontier over
+    /// Stage-1 survivors with a replayable SHA3-256 receipt.
+    ///
+    /// Enforces GACL read permissions before candidate hashing or dominance
+    /// checks when GACL is active.
+    pub fn pareto_frontier(
+        &self,
+        query: &horon_engine::StratifiedQuery,
+    ) -> HoronResult<horon_engine::StratifiedQueryResponse> {
+        if self.partial.is_some() {
+            return Err(HoronError::InvalidOperation(
+                "pareto_frontier is not yet supported in partial_reads mode".into(),
+            ));
+        }
+        if !self.gacl_active() {
+            return Ok(self.store.pareto_frontier(query)?);
+        }
+        Ok(self
+            .store
+            .pareto_frontier_filtered(query, |k| self.check_read(k).is_ok())?)
+    }
+
     /// Find k nearest nodes to an existing node by semantic dimensional distance.
     /// The queried node is excluded. Lock-free.
     /// When GACL is active, only accessible nodes are returned and the anchor
@@ -2924,7 +3007,7 @@ fn partial_nearest_semantic(
                 for d in 0..qvals.len() {
                     for sign in [-1i32, 1] {
                         let mut v = qvals.clone();
-                        v[d] = v[d] + FixedPoint::from_int(sign) * delta;
+                        v[d] += FixedPoint::from_int(sign) * delta;
                         probes.push(v);
                     }
                 }
@@ -2947,7 +3030,7 @@ fn partial_nearest_semantic(
                     break;
                 }
                 half *= 2;
-                delta = delta * FixedPoint::from_int(2);
+                delta *= FixedPoint::from_int(2);
             }
         } else {
             for i in 0..n {
@@ -3178,11 +3261,23 @@ impl HoronCore {
     }
 
     fn compact_inner(&self) -> HoronResult<()> {
-        self.compact_inner_filtered(None)
+        self.compact_inner_with_mode(None, None)
     }
 
-    fn compact_inner_filtered(
+    /// Rewrite the file while the caller ALREADY holds `self.wal` exclusively
+    /// (used by `purge_matching` to serialize live-key erasure and snapshot
+    /// rewrite atomically with zero concurrent WAL entries or sequence gaps).
+    fn compact_under_held_wal(
         &self,
+        wal: &mut WalWriter,
+        purge_filter: Option<&dyn Fn(&str) -> bool>,
+    ) -> HoronResult<()> {
+        self.compact_inner_with_mode(Some(wal), purge_filter)
+    }
+
+    fn compact_inner_with_mode(
+        &self,
+        mut held_wal: Option<&mut WalWriter>,
         purge_filter: Option<&dyn Fn(&str) -> bool>,
     ) -> HoronResult<()> {
         let layout = self.sem_layout();
@@ -3191,15 +3286,16 @@ impl HoronCore {
         let sem_bytes = layout.mem_bytes();
         let compressed = self.config.compression;
 
-        // Step 1: Record fence under WAL lock (brief hold)
-        let (fence_seq, fence_file_pos) = {
+        // Step 1: Record fence under WAL lock (brief hold for normal compact;
+        // continuous hold when `held_wal` is supplied by `purge_matching`).
+        let (fence_seq, fence_file_pos) = if let Some(wal) = held_wal.as_deref_mut() {
+            wal.flush_pending()?;
+            (wal.next_seq, wal.file.stream_position()?)
+        } else {
             let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
             wal.flush_pending()?;
-            let fence_seq = wal.next_seq;
-            let fence_file_pos = wal.file.stream_position()?;
-            (fence_seq, fence_file_pos)
+            (wal.next_seq, wal.file.stream_position()?)
         };
-        // WAL lock released — writes continue
 
         // Step 2: Snapshot from Store (lock-free DashMap iteration). In
         // partial mode the Store is only an overlay — merge in every
@@ -3336,11 +3432,19 @@ impl HoronCore {
         let snap_raw_len =
             snapshot::write_snapshot_with_raw_len(&mut tmp_file, &entries, compressed, true, &layout)?;
 
-        // Step 4: Acquire WAL lock for file swap
-        let mut wal = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+        // Step 4: Acquire WAL lock for file swap (or reuse the held guard).
+        let mut acquired_guard;
+        let wal: &mut WalWriter = match held_wal {
+            Some(w) => w,
+            None => {
+                acquired_guard = self.wal.lock().unwrap_or_else(|e| e.into_inner());
+                &mut acquired_guard
+            }
+        };
         wal.flush_pending()?;
 
-        // Read concurrent WAL entries (written since fence)
+        // Read concurrent WAL entries (written since fence). When `purge_filter`
+        // is active, `held_wal` was held continuously so `concurrent_count == 0`.
         let concurrent_count = wal.next_seq - fence_seq;
         let mut concurrent_entries = Vec::new();
         if concurrent_count > 0 {
@@ -3348,23 +3452,59 @@ impl HoronCore {
             if wal.wal_compressed {
                 let algo = wal.compression_algo;
                 while concurrent_entries.len() < concurrent_count as usize {
-                    match wal::read_wal_block(&mut wal.file, algo)? {
-                        Some((block_data, block_entry_count)) => {
+                    match wal::read_wal_block_detailed(&mut wal.file, algo) {
+                        wal::WalBlockReadStatus::Valid {
+                            decompressed: block_data,
+                            entry_count: block_entry_count,
+                        } => {
                             let mut cursor = std::io::Cursor::new(&block_data);
                             for _ in 0..block_entry_count {
-                                if let Some(entry) = WalEntry::read_from(&mut cursor, &layout)? {
-                                    concurrent_entries.push(entry);
+                                match WalEntry::read_from_detailed(&mut cursor, &layout) {
+                                    wal::WalReadStatus::Valid(entry) => {
+                                        concurrent_entries.push(entry);
+                                    }
+                                    wal::WalReadStatus::BadCrc { seq } => {
+                                        return Err(HoronError::CorruptedWalEntry {
+                                            seq,
+                                            message: "CRC mismatch in concurrent WAL block during compaction".into(),
+                                        });
+                                    }
+                                    wal::WalReadStatus::Truncated | wal::WalReadStatus::CleanEof => {
+                                        return Err(HoronError::InvalidFormat(
+                                            "truncated concurrent WAL block during compaction".into(),
+                                        ));
+                                    }
+                                    wal::WalReadStatus::Invalid(e) => return Err(e),
                                 }
                             }
                         }
-                        None => break,
+                        wal::WalBlockReadStatus::CleanEof => break,
+                        wal::WalBlockReadStatus::Truncated
+                        | wal::WalBlockReadStatus::InvalidHeader => {
+                            return Err(HoronError::InvalidFormat(
+                                "corrupt concurrent WAL block header during compaction".into(),
+                            ));
+                        }
+                        wal::WalBlockReadStatus::DecompressFailed { error } => return Err(error),
                     }
                 }
             } else {
                 for _ in 0..concurrent_count {
-                    match WalEntry::read_from(&mut wal.file, &layout)? {
-                        Some(entry) => concurrent_entries.push(entry),
-                        None => break,
+                    match WalEntry::read_from_detailed(&mut wal.file, &layout) {
+                        wal::WalReadStatus::Valid(entry) => concurrent_entries.push(entry),
+                        wal::WalReadStatus::CleanEof => break,
+                        wal::WalReadStatus::BadCrc { seq } => {
+                            return Err(HoronError::CorruptedWalEntry {
+                                seq,
+                                message: "CRC mismatch in concurrent WAL entry during compaction".into(),
+                            });
+                        }
+                        wal::WalReadStatus::Truncated => {
+                            return Err(HoronError::InvalidFormat(
+                                "truncated concurrent WAL entry during compaction".into(),
+                            ));
+                        }
+                        wal::WalReadStatus::Invalid(e) => return Err(e),
                     }
                 }
             }
@@ -3372,11 +3512,6 @@ impl HoronCore {
 
         // Temporal epochs: archive the pre-fence WAL span into a history sidecar BEFORE
         // the rename discards it (still in the fallible-and-abortable zone).
-        // The archived span is [old base_seq, fence_seq); concurrent entries
-        // stay in the live WAL only, so spans do not overlap in the normal
-        // path. A crash after this write but before the rename re-archives
-        // the same span next time under a new segment number — harmless,
-        // HoronHistory deduplicates by sequence number.
         if self.config.history_retention == HistoryRetention::Archive {
             let old_header_pos = wal.wal_data_offset - 8;
             wal.file.seek(SeekFrom::Start(old_header_pos))?;
@@ -3386,24 +3521,63 @@ impl HoronCore {
                 if wal.wal_compressed {
                     let algo = wal.compression_algo;
                     'archive: while wal.file.stream_position()? < fence_file_pos {
-                        match wal::read_wal_block(&mut wal.file, algo)? {
-                            Some((block, n)) => {
+                        match wal::read_wal_block_detailed(&mut wal.file, algo) {
+                            wal::WalBlockReadStatus::Valid {
+                                decompressed: block,
+                                entry_count: n,
+                            } => {
                                 let mut cursor = std::io::Cursor::new(&block);
                                 for _ in 0..n {
-                                    match WalEntry::read_from(&mut cursor, &layout)? {
-                                        Some(e) if e.seq < fence_seq => archived.push(e),
-                                        _ => break 'archive,
+                                    match WalEntry::read_from_detailed(&mut cursor, &layout) {
+                                        wal::WalReadStatus::Valid(e) if e.seq < fence_seq => {
+                                            archived.push(e);
+                                        }
+                                        wal::WalReadStatus::Valid(_)
+                                        | wal::WalReadStatus::CleanEof => break 'archive,
+                                        wal::WalReadStatus::BadCrc { seq } => {
+                                            return Err(HoronError::CorruptedWalEntry {
+                                                seq,
+                                                message: "CRC mismatch in pre-fence WAL block during archival".into(),
+                                            });
+                                        }
+                                        wal::WalReadStatus::Truncated => {
+                                            return Err(HoronError::InvalidFormat(
+                                                "truncated pre-fence WAL block during archival".into(),
+                                            ));
+                                        }
+                                        wal::WalReadStatus::Invalid(e) => return Err(e),
                                     }
                                 }
                             }
-                            None => break,
+                            wal::WalBlockReadStatus::CleanEof => break,
+                            wal::WalBlockReadStatus::Truncated
+                            | wal::WalBlockReadStatus::InvalidHeader => {
+                                return Err(HoronError::InvalidFormat(
+                                    "corrupt pre-fence WAL block header during archival".into(),
+                                ));
+                            }
+                            wal::WalBlockReadStatus::DecompressFailed { error } => return Err(error),
                         }
                     }
                 } else {
                     while wal.file.stream_position()? < fence_file_pos {
-                        match WalEntry::read_from(&mut wal.file, &layout)? {
-                            Some(e) if e.seq < fence_seq => archived.push(e),
-                            _ => break,
+                        match WalEntry::read_from_detailed(&mut wal.file, &layout) {
+                            wal::WalReadStatus::Valid(e) if e.seq < fence_seq => {
+                                archived.push(e);
+                            }
+                            wal::WalReadStatus::Valid(_) | wal::WalReadStatus::CleanEof => break,
+                            wal::WalReadStatus::BadCrc { seq } => {
+                                return Err(HoronError::CorruptedWalEntry {
+                                    seq,
+                                    message: "CRC mismatch in pre-fence WAL entry during archival".into(),
+                                });
+                            }
+                            wal::WalReadStatus::Truncated => {
+                                return Err(HoronError::InvalidFormat(
+                                    "truncated pre-fence WAL entry during archival".into(),
+                                ));
+                            }
+                            wal::WalReadStatus::Invalid(e) => return Err(e),
                         }
                     }
                 }
@@ -3424,9 +3598,9 @@ impl HoronCore {
             }
         }
 
-        if let Some(pred) = purge_filter {
-            concurrent_entries.retain(|e| e.key.is_empty() || !pred(&e.key));
-        }
+        // Note: when `purge_filter.is_some()`, `held_wal` was held continuously
+        // across key removal and compaction so `concurrent_entries` is empty.
+        debug_assert!(purge_filter.is_none() || concurrent_entries.is_empty());
 
         // Write WAL header + concurrent entries to tempfile
         wal::write_wal_header(&mut tmp_file, concurrent_entries.len() as u32, fence_seq)?;
@@ -3476,7 +3650,7 @@ impl HoronCore {
             })?;
             let mmap = map_snapshot_prefix(&new_file, snap_end)?;
             let hilbert_fn;
-            let hilbert_of: Option<&dyn Fn(&[u8]) -> u128> = match self.ma_bounds {
+            let hilbert_of: Option<HilbertFn<'_>> = match self.ma_bounds {
                 Some(b) => {
                     // Same decode-first rule as the open_partial scan.
                     hilbert_fn = move |sem: &[u8]| {
@@ -4033,6 +4207,8 @@ where
     F: FnMut(&WalEntry) -> HoronResult<()>,
 {
     let file_len = file.metadata()?.len();
+    let wal_mem_budget = snapshot::decoded_memory_budget(file_len as usize);
+    let mut wal_decoded_mem = 0usize;
     let mut next_seq = fallback_next_seq;
     let mut valid: u32 = 0;
     let mut expected_seq = initial_expected_seq;
@@ -4094,6 +4270,13 @@ where
                 } => {
                     let block_end = file.stream_position()?;
                     let more_bytes_follow = block_end < file_len;
+                    wal_decoded_mem = wal_decoded_mem.saturating_add(block_data.len());
+                    if wal_decoded_mem > wal_mem_budget {
+                        return Err(HoronError::InvalidFormat(format!(
+                            "cumulative decompressed WAL size ({} bytes) exceeds budget ({} bytes)",
+                            wal_decoded_mem, wal_mem_budget
+                        )));
+                    }
                     // Parse and validate the whole block before applying.
                     let mut cursor = std::io::Cursor::new(&block_data);
                     let mut entries = Vec::with_capacity((block_entry_count as usize).min(WAL_BLOCK_SIZE));
@@ -5040,6 +5223,12 @@ impl HoronReader {
         file.read_exact(&mut b4)?;
         let node_count_u32 = u32::from_le_bytes(b4);
         let node_count = node_count_u32 as usize;
+        if node_count != header.node_count as usize {
+            return Err(HoronError::InvalidFormat(format!(
+                "snapshot node count {} does not match header node_count {}",
+                node_count, header.node_count
+            )));
+        }
         if node_count > snap_byte_len / 8 + 1 {
             return Err(HoronError::InvalidFormat(format!(
                 "snapshot node count {} impossible for {} section bytes",
@@ -5081,7 +5270,7 @@ impl HoronReader {
         }
 
         let hilbert_fn;
-        let hilbert_of: Option<&dyn Fn(&[u8]) -> u128> = match ma_bounds {
+        let hilbert_of: Option<HilbertFn<'_>> = match ma_bounds {
             Some(b) => {
                 hilbert_fn = move |sem: &[u8]| {
                     if layout.quantized {
@@ -5169,6 +5358,13 @@ impl HoronReader {
 
         let mut snap_entries =
             snapshot::read_snapshot(&mut file, compressed, &layout, snapshot_has_crc)?;
+        if snap_entries.len() != header.node_count as usize {
+            return Err(HoronError::InvalidFormat(format!(
+                "snapshot node count {} does not match header node_count {}",
+                snap_entries.len(),
+                header.node_count
+            )));
+        }
         if meaning_addressed && !lazy_geometry {
             // Hilbert order on disk; Sarkar replay needs parents first.
             snap_entries.sort_by(|a, b| {

@@ -33,7 +33,8 @@ use crate::file::{HoronReader, RefreshOutcome};
 use crate::format::{DIM_USER_DEFINED_START, FLAG_MEANING_ADDRESSED, HEADER_SIZE};
 use crate::header::GeoHeader;
 use crate::quant::SemLayout;
-use crate::wal::{self, WalEntry};
+use crate::wal::{self, WalEntry, WalPayload};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 /// Default socket / request timeout for [`StdHttpTransport`].
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -136,6 +137,282 @@ pub fn sign_tail_hmac_sha256(key: &[u8], offset: u64, tail_bytes: &[u8]) -> Stri
         "hmac-sha256={}",
         hex_encode(&compute_tail_mac(key, offset, tail_bytes))
     )
+}
+
+/// Asymmetric RFC 8032 Ed25519 [`ReplicaVerifier`] using strict verification
+/// (`VerifyingKey::verify_strict`, rejecting small-order and malleable signatures).
+///
+/// Replicas hold only the 32-byte public key — compromising a replica never
+/// reveals a signing secret. Publishers set `X-Horon-Signature: ed25519=<128-hex>`:
+/// - Full snapshot (`200 OK`): [`sign_full_ed25519`] signs
+///   `b"horon-full-ed25519-v1:" || SHA256(bytes)`.
+/// - Incremental WAL tail (`206 Partial Content`): [`sign_tail_ed25519`] signs
+///   `b"horon-tail-ed25519-v1:" || offset.to_le_bytes() || SHA256(tail_bytes)`.
+#[derive(Clone, Debug)]
+pub struct Ed25519Verifier {
+    verifying_key: VerifyingKey,
+}
+
+impl Ed25519Verifier {
+    /// Construct a verifier from a raw 32-byte Ed25519 public key.
+    pub fn from_public_key_bytes(public_key: [u8; 32]) -> HoronResult<Self> {
+        let verifying_key = VerifyingKey::from_bytes(&public_key).map_err(|e| {
+            HoronError::Config(format!("invalid Ed25519 verifying key: {}", e))
+        })?;
+        Ok(Self { verifying_key })
+    }
+
+    /// Construct a verifier from a 64-character hex-encoded Ed25519 public key.
+    pub fn from_hex(hex_key: &str) -> HoronResult<Self> {
+        let raw = hex_decode_32(hex_key.trim()).ok_or_else(|| {
+            HoronError::Config("Ed25519 public key must be 64 hex characters (32 bytes)".into())
+        })?;
+        Self::from_public_key_bytes(raw)
+    }
+
+    /// Return the 32-byte public key.
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.verifying_key.to_bytes()
+    }
+}
+
+impl ReplicaVerifier for Ed25519Verifier {
+    fn verify_full(
+        &self,
+        bytes: &[u8],
+        _etag: Option<&str>,
+        signature: Option<&str>,
+    ) -> HoronResult<()> {
+        let sig_hdr = signature.ok_or_else(|| {
+            HoronError::InvalidFormat(
+                "missing X-Horon-Signature header on full replica response".to_string(),
+            )
+        })?;
+        let sig = parse_ed25519_sig_header(sig_hdr, "full replica")?;
+        let msg = ed25519_full_message(bytes);
+        self.verifying_key.verify_strict(&msg, &sig).map_err(|_| {
+            HoronError::InvalidFormat(
+                "Ed25519 X-Horon-Signature verification failed for full replica".to_string(),
+            )
+        })
+    }
+
+    fn verify_tail(
+        &self,
+        offset: u64,
+        tail_bytes: &[u8],
+        _etag: Option<&str>,
+        signature: Option<&str>,
+    ) -> HoronResult<()> {
+        let sig_hdr = signature.ok_or_else(|| {
+            HoronError::InvalidFormat(
+                "missing X-Horon-Signature header on incremental WAL tail response".to_string(),
+            )
+        })?;
+        let sig = parse_ed25519_sig_header(sig_hdr, "incremental WAL tail")?;
+        let msg = ed25519_tail_message(offset, tail_bytes);
+        self.verifying_key.verify_strict(&msg, &sig).map_err(|_| {
+            HoronError::InvalidFormat(
+                "Ed25519 X-Horon-Signature verification failed for incremental WAL tail"
+                    .to_string(),
+            )
+        })
+    }
+}
+
+/// Sign a full `.htt` file payload with a 32-byte Ed25519 signing seed,
+/// returning the `X-Horon-Signature` header value (`ed25519=<128-hex>`).
+pub fn sign_full_ed25519(signing_key_bytes: &[u8; 32], bytes: &[u8]) -> String {
+    let sk = SigningKey::from_bytes(signing_key_bytes);
+    let msg = ed25519_full_message(bytes);
+    let sig = sk.sign(&msg);
+    format!("ed25519={}", hex_encode(&sig.to_bytes()))
+}
+
+/// Sign an incremental `206` WAL tail starting at `offset` with a 32-byte Ed25519
+/// signing seed, returning `ed25519=<128-hex>`.
+pub fn sign_tail_ed25519(
+    signing_key_bytes: &[u8; 32],
+    offset: u64,
+    tail_bytes: &[u8],
+) -> String {
+    let sk = SigningKey::from_bytes(signing_key_bytes);
+    let msg = ed25519_tail_message(offset, tail_bytes);
+    let sig = sk.sign(&msg);
+    format!("ed25519={}", hex_encode(&sig.to_bytes()))
+}
+
+/// Canonical, C2SP-signed-note-inspired replication checkpoint binding a `.htt`
+/// file's identity (`origin`), monotonic logical position (`epoch`, `next_seq`),
+/// exact byte length, and SHA-256 content digest under an Ed25519 signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedCheckpoint {
+    /// Logical origin identifier (e.g. `"prod.example/users.htt"`).
+    pub origin: String,
+    /// Highest sealed epoch present in the file (`0` if epochs unused).
+    pub epoch: u64,
+    /// Next expected WAL sequence number (strictly monotonic across writes).
+    pub next_seq: u32,
+    /// Exact byte length of the `.htt` file.
+    pub file_bytes: u64,
+    /// SHA-256 digest of the complete `.htt` file bytes.
+    pub sha256: [u8; 32],
+    /// Strict RFC 8032 Ed25519 signature over [`Self::canonical_body`].
+    pub signature: [u8; 64],
+}
+
+impl SignedCheckpoint {
+    /// Canonical line-delimited body signed by Ed25519.
+    pub fn canonical_body(&self) -> String {
+        format!(
+            "horon-checkpoint-v1\norigin={}\nepoch={}\nnext_seq={}\nbytes={}\nsha256={}\n",
+            self.origin,
+            self.epoch,
+            self.next_seq,
+            self.file_bytes,
+            hex_encode(&self.sha256)
+        )
+    }
+
+    /// Create and Ed25519-sign a checkpoint for `payload` at `(epoch, next_seq)`.
+    pub fn sign(
+        origin: impl Into<String>,
+        epoch: u64,
+        next_seq: u32,
+        payload: &[u8],
+        signing_key_bytes: &[u8; 32],
+    ) -> Self {
+        let sha256 = sha256_bytes(payload);
+        let mut cp = Self {
+            origin: origin.into(),
+            epoch,
+            next_seq,
+            file_bytes: payload.len() as u64,
+            sha256,
+            signature: [0u8; 64],
+        };
+        let sk = SigningKey::from_bytes(signing_key_bytes);
+        cp.signature = sk.sign(cp.canonical_body().as_bytes()).to_bytes();
+        cp
+    }
+
+    /// Serialize to a C2SP-style signed note text block.
+    pub fn to_note(&self) -> String {
+        format!(
+            "{}\n— {} {}\n",
+            self.canonical_body(),
+            self.origin,
+            hex_encode(&self.signature)
+        )
+    }
+
+    /// Parse a C2SP-style signed note produced by [`Self::to_note`].
+    pub fn from_note(text: &str) -> HoronResult<Self> {
+        let (body, sig_section) = text.split_once("\n\n").ok_or_else(|| {
+            HoronError::InvalidFormat("signed checkpoint missing blank-line signature separator".into())
+        })?;
+        let mut lines = body.lines();
+        if lines.next() != Some("horon-checkpoint-v1") {
+            return Err(HoronError::InvalidFormat(
+                "signed checkpoint missing horon-checkpoint-v1 header".into(),
+            ));
+        }
+        let mut origin: Option<String> = None;
+        let mut epoch: Option<u64> = None;
+        let mut next_seq: Option<u32> = None;
+        let mut file_bytes: Option<u64> = None;
+        let mut sha256: Option<[u8; 32]> = None;
+        for line in lines {
+            if let Some(v) = line.strip_prefix("origin=") {
+                origin = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("epoch=") {
+                epoch = v.parse::<u64>().ok();
+            } else if let Some(v) = line.strip_prefix("next_seq=") {
+                next_seq = v.parse::<u32>().ok();
+            } else if let Some(v) = line.strip_prefix("bytes=") {
+                file_bytes = v.parse::<u64>().ok();
+            } else if let Some(v) = line.strip_prefix("sha256=") {
+                sha256 = hex_decode_32(v);
+            }
+        }
+        let origin = origin.ok_or_else(|| HoronError::InvalidFormat("checkpoint missing origin".into()))?;
+        let epoch = epoch.ok_or_else(|| HoronError::InvalidFormat("checkpoint missing epoch".into()))?;
+        let next_seq = next_seq.ok_or_else(|| HoronError::InvalidFormat("checkpoint missing next_seq".into()))?;
+        let file_bytes = file_bytes.ok_or_else(|| HoronError::InvalidFormat("checkpoint missing bytes".into()))?;
+        let sha256 = sha256.ok_or_else(|| HoronError::InvalidFormat("checkpoint missing sha256".into()))?;
+
+        let sig_line = sig_section
+            .lines()
+            .find(|l| l.starts_with("— "))
+            .ok_or_else(|| HoronError::InvalidFormat("checkpoint missing signature line".into()))?;
+        let rest = sig_line.trim_start_matches("— ").trim();
+        let (sig_origin, sig_hex) = rest.rsplit_once(' ').ok_or_else(|| {
+            HoronError::InvalidFormat("malformed checkpoint signature line".into())
+        })?;
+        if sig_origin != origin {
+            return Err(HoronError::InvalidFormat(format!(
+                "checkpoint signature origin '{}' does not match body origin '{}'",
+                sig_origin, origin
+            )));
+        }
+        let signature = hex_decode_64(sig_hex).ok_or_else(|| {
+            HoronError::InvalidFormat("malformed 64-byte Ed25519 checkpoint signature".into())
+        })?;
+
+        Ok(Self {
+            origin,
+            epoch,
+            next_seq,
+            file_bytes,
+            sha256,
+            signature,
+        })
+    }
+
+    /// Verify signature authenticity, expected origin, exact payload SHA-256 &
+    /// byte length, and exact `(epoch, next_seq)` match.
+    pub fn verify(
+        &self,
+        expected_origin: &str,
+        public_key_bytes: &[u8; 32],
+        payload: &[u8],
+        observed_epoch: u64,
+        observed_next_seq: u32,
+    ) -> HoronResult<()> {
+        if self.origin != expected_origin {
+            return Err(HoronError::InvalidFormat(format!(
+                "checkpoint origin mismatch: expected '{}', got '{}'",
+                expected_origin, self.origin
+            )));
+        }
+        if self.epoch != observed_epoch || self.next_seq != observed_next_seq {
+            return Err(HoronError::InvalidFormat(format!(
+                "checkpoint position (epoch={}, next_seq={}) does not match file (epoch={}, next_seq={})",
+                self.epoch, self.next_seq, observed_epoch, observed_next_seq
+            )));
+        }
+        if self.file_bytes != payload.len() as u64 {
+            return Err(HoronError::InvalidFormat(format!(
+                "checkpoint byte length {} does not match payload {} bytes",
+                self.file_bytes,
+                payload.len()
+            )));
+        }
+        let actual_sha = sha256_bytes(payload);
+        if !ct_eq_32(&actual_sha, &self.sha256) {
+            return Err(HoronError::InvalidFormat(
+                "checkpoint SHA-256 digest does not match payload".into(),
+            ));
+        }
+        let vk = VerifyingKey::from_bytes(public_key_bytes).map_err(|e| {
+            HoronError::Config(format!("invalid Ed25519 verifying key: {}", e))
+        })?;
+        let sig = Signature::from_bytes(&self.signature);
+        vk.verify_strict(self.canonical_body().as_bytes(), &sig)
+            .map_err(|_| {
+                HoronError::InvalidFormat("Ed25519 signed checkpoint verification failed".into())
+            })
+    }
 }
 
 /// Metadata returned by an HTTP `HEAD` request.
@@ -536,27 +813,78 @@ struct LocalSyncState {
     compression_algo: u8,
     layout: SemLayout,
     next_seq: u32,
+    highest_epoch: u64,
     seen_any_wal_entry: bool,
+}
+
+/// Monotonic anti-rollback watermark persisted across replica restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+struct Watermark {
+    epoch: u64,
+    next_seq: u32,
 }
 
 /// Incremental HTTP/S3 replica puller for a single remote `.htt` file.
 ///
-/// Tracks the last observed `ETag` in a `<local>.pull.etag` sidecar so
-/// restarts resume incrementally from the local file size without re-fetching
-/// the snapshot.
+/// Tracks the last observed `ETag` in `<local>.pull.etag` and the highest
+/// verified `(epoch, next_seq)` watermark in `<local>.pull.state` so restarts
+/// resume incrementally AND reject old-snapshot replay/rollback attacks.
+///
+/// **Secure by default**: [`HoronPuller::new`], [`HoronPuller::with_ed25519_key`],
+/// and [`HoronPuller::with_hmac_key`] require `https://`, cryptographic
+/// verification, and monotonic anti-rollback. For plaintext local testing
+/// without signatures, opt out explicitly with [`HoronPuller::insecure_unsigned`].
 pub struct HoronPuller<T: HttpRangeTransport = StdHttpTransport> {
     url: String,
     local_path: PathBuf,
     transport: T,
     last_etag: Option<String>,
     local_state: Option<LocalSyncState>,
+    high_watermark: Option<Watermark>,
     verifier: Option<Box<dyn ReplicaVerifier>>,
     require_https: bool,
+    allow_rollback: bool,
 }
 
 impl HoronPuller<StdHttpTransport> {
-    /// Create a puller using the default zero-dependency [`StdHttpTransport`].
-    pub fn new(url: impl Into<String>, local_path: impl AsRef<Path>) -> Self {
+    /// Create a secure-by-default puller using [`StdHttpTransport`], requiring
+    /// `https://`, cryptographic verification via `verifier`, and monotonic
+    /// anti-rollback protection.
+    pub fn new(
+        url: impl Into<String>,
+        local_path: impl AsRef<Path>,
+        verifier: impl ReplicaVerifier + 'static,
+    ) -> Self {
+        Self::with_transport(url, local_path, StdHttpTransport::new())
+            .with_verifier(verifier)
+            .with_require_https(true)
+    }
+
+    /// Create a secure-by-default puller authenticating all snapshots and WAL
+    /// tails with a 32-byte Ed25519 public key over `https://`.
+    pub fn with_ed25519_key(
+        url: impl Into<String>,
+        local_path: impl AsRef<Path>,
+        public_key: [u8; 32],
+    ) -> HoronResult<Self> {
+        let verifier = Ed25519Verifier::from_public_key_bytes(public_key)?;
+        Ok(Self::new(url, local_path, verifier))
+    }
+
+    /// Create a secure-by-default puller authenticating all snapshots and WAL
+    /// tails with an HMAC-SHA256 shared key over `https://`.
+    pub fn with_hmac_key(
+        url: impl Into<String>,
+        local_path: impl AsRef<Path>,
+        key: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self::new(url, local_path, HmacSha256Verifier::new(key))
+    }
+
+    /// Explicitly create an **unauthenticated, plaintext-HTTP-capable** puller
+    /// for local testing or trusted-LAN development. Monotonic anti-rollback
+    /// remains active unless `.with_allow_rollback(true)` is also called.
+    pub fn insecure_unsigned(url: impl Into<String>, local_path: impl AsRef<Path>) -> Self {
         Self::with_transport(url, local_path, StdHttpTransport::new())
     }
 }
@@ -570,14 +898,22 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
     ) -> Self {
         let local_path = local_path.as_ref().to_path_buf();
         let last_etag = load_etag_sidecar(&local_path);
+        let high_watermark = load_watermark_sidecar(&local_path).or_else(|| {
+            inspect_local_file(&local_path).ok().map(|s| Watermark {
+                epoch: s.highest_epoch,
+                next_seq: s.next_seq,
+            })
+        });
         Self {
             url: url.into(),
             local_path,
             transport,
             last_etag,
             local_state: None,
+            high_watermark,
             verifier: None,
             require_https: false,
+            allow_rollback: false,
         }
     }
 
@@ -594,9 +930,22 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
         self.with_verifier(HmacSha256Verifier::new(key))
     }
 
+    /// Authenticate pulled snapshots and WAL tails using an Ed25519 public key.
+    pub fn with_ed25519_public_key(self, public_key: [u8; 32]) -> HoronResult<Self> {
+        Ok(self.with_verifier(Ed25519Verifier::from_public_key_bytes(public_key)?))
+    }
+
     /// When enabled, refuse to pull from non-`https://` URLs.
     pub fn with_require_https(mut self, require_https: bool) -> Self {
         self.require_https = require_https;
+        self
+    }
+
+    /// Allow full-snapshot downloads with an `(epoch, next_seq)` older than
+    /// the previously verified watermark. Defaults to `false` (anti-rollback
+    /// enforced); set to `true` only for deliberate disaster-recovery resets.
+    pub fn with_allow_rollback(mut self, allow_rollback: bool) -> Self {
+        self.allow_rollback = allow_rollback;
         self
     }
 
@@ -704,7 +1053,8 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
                 // catches the rare case where the remote compacted AND regrew
                 // past `local_len` between polls.
                 let state = self.ensure_local_state(local_len)?;
-                let Some((new_next_seq, saw_entries)) = validate_wal_tail(&resp.body, &state)
+                let Some((new_next_seq, new_epoch, saw_entries)) =
+                    validate_wal_tail(&resp.body, &state)
                 else {
                     return self.full_sync(FullSyncReason::EtagChanged);
                 };
@@ -719,10 +1069,15 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
                 let mut updated = state;
                 updated.file_len = total_bytes;
                 updated.next_seq = new_next_seq;
+                updated.highest_epoch = new_epoch;
                 if saw_entries {
                     updated.seen_any_wal_entry = true;
                 }
                 self.local_state = Some(updated);
+                self.record_watermark(Watermark {
+                    epoch: new_epoch,
+                    next_seq: new_next_seq,
+                })?;
 
                 if let Some(etag) = resp.etag.or(head.etag) {
                     self.record_etag(Some(etag))?;
@@ -807,11 +1162,55 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
+        // Inspect staged file's monotonic watermark `(highest_epoch, next_seq)`
+        // and reject old-snapshot replay / rollback unless explicitly permitted.
+        let staged_state = match inspect_local_file(&tmp) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        let candidate_wm = Watermark {
+            epoch: staged_state.highest_epoch,
+            next_seq: staged_state.next_seq,
+        };
+        if !self.allow_rollback {
+            if let Some(prev_wm) = self.high_watermark {
+                if candidate_wm < prev_wm {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(HoronError::InvalidFormat(format!(
+                        "replication rollback rejected: remote (epoch={}, next_seq={}) is older than local watermark (epoch={}, next_seq={})",
+                        candidate_wm.epoch, candidate_wm.next_seq, prev_wm.epoch, prev_wm.next_seq
+                    )));
+                }
+            }
+        }
         fs::rename(&tmp, &self.local_path)?;
         fsync_parent_dir(&self.local_path);
 
-        self.local_state = None;
+        self.local_state = Some(staged_state);
+        self.record_watermark(candidate_wm)?;
         self.record_etag(etag)?;
+        Ok(())
+    }
+
+    fn record_watermark(&mut self, wm: Watermark) -> HoronResult<()> {
+        let effective = match self.high_watermark {
+            Some(prev) if !self.allow_rollback => prev.max(wm),
+            _ => wm,
+        };
+        self.high_watermark = Some(effective);
+        let sidecar = watermark_sidecar_path(&self.local_path);
+        let tmp = sidecar.with_extension("state.tmp");
+        let text = format!("epoch={}\nnext_seq={}\n", effective.epoch, effective.next_seq);
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, &sidecar)?;
+        fsync_parent_dir(&sidecar);
         Ok(())
     }
 
@@ -868,6 +1267,12 @@ fn inspect_local_file(path: &Path) -> HoronResult<LocalSyncState> {
     let snap_byte_len = u32::from_le_bytes(buf4);
     file.read_exact(&mut buf4)?;
     let node_count = u32::from_le_bytes(buf4);
+    if node_count != header.node_count {
+        return Err(HoronError::InvalidFormat(format!(
+            "snapshot node count {} does not match header node_count {}",
+            node_count, header.node_count
+        )));
+    }
     if node_count > 0 && compressed {
         file.read_exact(&mut buf4)?;
         let comp_len = u32::from_le_bytes(buf4) as u64;
@@ -881,24 +1286,36 @@ fn inspect_local_file(path: &Path) -> HoronResult<LocalSyncState> {
 
     let (_entry_count, wal_base_seq) = wal::read_wal_header(&mut file)?;
     let mut next_seq = wal_base_seq;
+    let mut highest_epoch = 0u64;
     let mut seen_any = false;
 
     if header.wal_compressed() {
         let algo = header.compression_algo();
-        while let Ok(Some((decompressed, block_count))) = wal::read_wal_block(&mut file, algo) {
+        'blocks: while let wal::WalBlockReadStatus::Valid {
+            decompressed,
+            entry_count: block_count,
+        } = wal::read_wal_block_detailed(&mut file, algo)
+        {
             let mut cursor = Cursor::new(&decompressed);
             for _ in 0..block_count {
-                match WalEntry::read_from(&mut cursor, &layout) {
-                    Ok(Some(entry)) => {
+                match WalEntry::read_from_detailed(&mut cursor, &layout) {
+                    wal::WalReadStatus::Valid(entry) => {
+                        if let WalPayload::Epoch { epoch_id, .. } = entry.payload {
+                            highest_epoch = highest_epoch.max(epoch_id);
+                        }
                         next_seq = entry.seq.saturating_add(1);
                         seen_any = true;
                     }
-                    _ => break,
+                    _ => break 'blocks,
                 }
             }
         }
     } else {
-        while let Ok(Some(entry)) = WalEntry::read_from(&mut file, &layout) {
+        while let wal::WalReadStatus::Valid(entry) = WalEntry::read_from_detailed(&mut file, &layout)
+        {
+            if let WalPayload::Epoch { epoch_id, .. } = entry.payload {
+                highest_epoch = highest_epoch.max(epoch_id);
+            }
             next_seq = entry.seq.saturating_add(1);
             seen_any = true;
         }
@@ -910,15 +1327,17 @@ fn inspect_local_file(path: &Path) -> HoronResult<LocalSyncState> {
         compression_algo: header.compression_algo(),
         layout,
         next_seq,
+        highest_epoch,
         seen_any_wal_entry: seen_any,
     })
 }
 
 /// Validate that `tail` consists solely of complete, CRC-valid WAL entries or
 /// compressed WAL blocks continuing cleanly from `state.next_seq`.
-fn validate_wal_tail(tail: &[u8], state: &LocalSyncState) -> Option<(u32, bool)> {
+fn validate_wal_tail(tail: &[u8], state: &LocalSyncState) -> Option<(u32, u64, bool)> {
     let mut cursor = Cursor::new(tail);
     let mut expected_seq = state.next_seq;
+    let mut highest_epoch = state.highest_epoch;
     let mut seen_any = state.seen_any_wal_entry;
     let mut count = 0usize;
 
@@ -930,23 +1349,36 @@ fn validate_wal_tail(tail: &[u8], state: &LocalSyncState) -> Option<(u32, bool)>
         } else if entry.seq < expected_seq {
             return false;
         }
-        expected_seq = entry.seq.checked_add(1).unwrap_or(u32::MAX);
+        if let WalPayload::Epoch { epoch_id, .. } = entry.payload {
+            highest_epoch = highest_epoch.max(epoch_id);
+        }
+        expected_seq = entry.seq.saturating_add(1);
         seen_any = true;
         count += 1;
         true
     };
 
+    let mut used_mem = 0usize;
+    let mem_budget = crate::snapshot::decoded_memory_budget(tail.len());
+
     if state.wal_compressed {
         while (cursor.position() as usize) < tail.len() {
-            let block = match wal::read_wal_block(&mut cursor, state.compression_algo) {
-                Ok(Some(b)) => b,
-                _ => return None,
-            };
-            let (decompressed, block_count) = block;
+            let (decompressed, block_count) =
+                match wal::read_wal_block_detailed(&mut cursor, state.compression_algo) {
+                    wal::WalBlockReadStatus::Valid {
+                        decompressed,
+                        entry_count,
+                    } => (decompressed, entry_count),
+                    _ => return None,
+                };
+            used_mem = used_mem.saturating_add(decompressed.len());
+            if used_mem > mem_budget {
+                return None;
+            }
             let mut inner = Cursor::new(&decompressed);
             for _ in 0..block_count {
-                let entry = match WalEntry::read_from(&mut inner, &state.layout) {
-                    Ok(Some(e)) => e,
+                let entry = match WalEntry::read_from_detailed(&mut inner, &state.layout) {
+                    wal::WalReadStatus::Valid(e) => e,
                     _ => return None,
                 };
                 if !check_entry(entry) {
@@ -959,8 +1391,8 @@ fn validate_wal_tail(tail: &[u8], state: &LocalSyncState) -> Option<(u32, bool)>
         }
     } else {
         while (cursor.position() as usize) < tail.len() {
-            let entry = match WalEntry::read_from(&mut cursor, &state.layout) {
-                Ok(Some(e)) => e,
+            let entry = match WalEntry::read_from_detailed(&mut cursor, &state.layout) {
+                wal::WalReadStatus::Valid(e) => e,
                 _ => return None,
             };
             if !check_entry(entry) {
@@ -972,13 +1404,36 @@ fn validate_wal_tail(tail: &[u8], state: &LocalSyncState) -> Option<(u32, bool)>
     if count == 0 || (cursor.position() as usize) != tail.len() {
         return None;
     }
-    Some((expected_seq, true))
+    Some((expected_seq, highest_epoch, true))
 }
 
 fn etag_sidecar_path(local_path: &Path) -> PathBuf {
     let mut os = local_path.as_os_str().to_os_string();
     os.push(".pull.etag");
     PathBuf::from(os)
+}
+
+fn watermark_sidecar_path(local_path: &Path) -> PathBuf {
+    let mut os = local_path.as_os_str().to_os_string();
+    os.push(".pull.state");
+    PathBuf::from(os)
+}
+
+fn load_watermark_sidecar(local_path: &Path) -> Option<Watermark> {
+    let text = fs::read_to_string(watermark_sidecar_path(local_path)).ok()?;
+    let mut epoch = None;
+    let mut next_seq = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("epoch=") {
+            epoch = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("next_seq=") {
+            next_seq = v.trim().parse::<u32>().ok();
+        }
+    }
+    Some(Watermark {
+        epoch: epoch?,
+        next_seq: next_seq?,
+    })
 }
 
 fn tmp_file_path(local_path: &Path) -> PathBuf {
@@ -1290,7 +1745,11 @@ fn decode_chunked(raw: &[u8], max_body_bytes: usize) -> HoronResult<Vec<u8>> {
         if chunk_len == 0 {
             break;
         }
-        if out.len().checked_add(chunk_len).map_or(true, |n| n > max_body_bytes) {
+        if out
+            .len()
+            .checked_add(chunk_len)
+            .is_none_or(|n| n > max_body_bytes)
+        {
             return Err(HoronError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1602,6 +2061,58 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+fn ed25519_full_message(bytes: &[u8]) -> Vec<u8> {
+    let digest = sha256_bytes(bytes);
+    let mut msg = Vec::with_capacity(22 + 32);
+    msg.extend_from_slice(b"horon-full-ed25519-v1:");
+    msg.extend_from_slice(&digest);
+    msg
+}
+
+fn ed25519_tail_message(offset: u64, tail_bytes: &[u8]) -> Vec<u8> {
+    let digest = sha256_bytes(tail_bytes);
+    let mut msg = Vec::with_capacity(22 + 8 + 32);
+    msg.extend_from_slice(b"horon-tail-ed25519-v1:");
+    msg.extend_from_slice(&offset.to_le_bytes());
+    msg.extend_from_slice(&digest);
+    msg
+}
+
+fn hex_decode_64(s: &str) -> Option<[u8; 64]> {
+    let b = s.as_bytes();
+    if b.len() != 128 {
+        return None;
+    }
+    let mut out = [0u8; 64];
+    for i in 0..64 {
+        let hi = hex_nibble(b[i * 2])?;
+        let lo = hex_nibble(b[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn parse_ed25519_sig_header(header_val: &str, context: &str) -> HoronResult<Signature> {
+    let trimmed = header_val.trim();
+    let hex_part = trimmed
+        .strip_prefix("ed25519=")
+        .or_else(|| trimmed.strip_prefix("ED25519="))
+        .unwrap_or(trimmed);
+    let raw = hex_decode_64(hex_part).ok_or_else(|| {
+        HoronError::InvalidFormat(format!(
+            "malformed Ed25519 X-Horon-Signature header for {}",
+            context
+        ))
+    })?;
+    Ok(Signature::from_bytes(&raw))
 }
 
 fn verify_mac_header(header_val: &str, expected: &[u8; 32], context: &str) -> HoronResult<()> {

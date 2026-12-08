@@ -327,7 +327,7 @@ fn live_range_replication_append_compact_and_restart() {
     let url = server.url("/store.htt");
 
     // 1. Initial bootstrap full sync.
-    let mut puller = HoronPuller::new(&url, &replica_path);
+    let mut puller = HoronPuller::insecure_unsigned(&url, &replica_path);
     let outcome = puller.pull_once().unwrap();
     let initial_len = match outcome {
         PullOutcome::FullSync { total_bytes, reason } => {
@@ -393,7 +393,7 @@ fn live_range_replication_append_compact_and_restart() {
 
     // 5. Restarting a brand-new HoronPuller reuses `.pull.etag` sidecar with 0 full GETs.
     drop(puller);
-    let mut puller2 = HoronPuller::new(&url, &replica_path);
+    let mut puller2 = HoronPuller::insecure_unsigned(&url, &replica_path);
     assert!(puller2.last_etag().is_some());
     let (_, full_before, _, _) = server.counts();
     assert!(matches!(puller2.pull_once().unwrap(), PullOutcome::UpToDate { .. }));
@@ -449,7 +449,7 @@ fn compaction_followed_by_regrowth_recovers_via_full_sync() {
     primary.flush().unwrap();
 
     let server = TestHttpServer::start(primary_path.clone());
-    let mut puller = HoronPuller::new(server.url("/store.htt"), &replica_path);
+    let mut puller = HoronPuller::insecure_unsigned(server.url("/store.htt"), &replica_path);
     puller.pull_once().unwrap();
     let mut reader = HoronReader::open_lazy(&replica_path).unwrap();
     let local_before = std::fs::metadata(&replica_path).unwrap().len();
@@ -509,7 +509,7 @@ fn compressed_wal_range_sync_and_server_fallbacks() {
     let server = TestHttpServer::start(primary_path.clone());
     // Follow 302 redirect on bootstrap and subsequent syncs.
     server.set_mode(ServerMode::RedirectFrom("/redirect.htt"));
-    let mut puller = HoronPuller::new(server.url("/redirect.htt"), &replica_path);
+    let mut puller = HoronPuller::insecure_unsigned(server.url("/redirect.htt"), &replica_path);
     assert!(matches!(
         puller.pull_once().unwrap(),
         PullOutcome::FullSync { reason: FullSyncReason::Initial, .. }
@@ -571,8 +571,18 @@ fn cli_htt_pull_bootstraps_and_appends() {
     let server = TestHttpServer::start(primary_path.clone());
     let url = server.url("/store.htt");
 
-    let out1 = std::process::Command::new(env!("CARGO_BIN_EXE_htt"))
+    // Safe by default: omitting verification keys and --insecure-unsigned must fail.
+    let refused = std::process::Command::new(env!("CARGO_BIN_EXE_htt"))
         .args(["pull", &url, replica_path.to_str().unwrap()])
+        .output()
+        .expect("run htt pull without auth");
+    assert!(
+        !refused.status.success(),
+        "htt pull must refuse unsigned replication by default"
+    );
+
+    let out1 = std::process::Command::new(env!("CARGO_BIN_EXE_htt"))
+        .args(["pull", &url, replica_path.to_str().unwrap(), "--insecure-unsigned"])
         .output()
         .expect("run htt pull");
     assert!(
@@ -586,7 +596,7 @@ fn cli_htt_pull_bootstraps_and_appends() {
     primary.flush().unwrap();
 
     let out2 = std::process::Command::new(env!("CARGO_BIN_EXE_htt"))
-        .args(["pull", &url, replica_path.to_str().unwrap()])
+        .args(["pull", &url, replica_path.to_str().unwrap(), "--insecure-unsigned"])
         .output()
         .expect("run htt pull second time");
     assert!(
@@ -618,7 +628,7 @@ fn corrupt_html_200_never_clobbers_healthy_replica_and_chunked_tcp_works() {
     let server = TestHttpServer::start(primary_path.clone());
     // Bootstrap over Transfer-Encoding: chunked on real loopback TCP!
     server.set_mode(ServerMode::ChunkedFull);
-    let mut puller = HoronPuller::new(server.url("/store.htt"), &replica_path);
+    let mut puller = HoronPuller::insecure_unsigned(server.url("/store.htt"), &replica_path);
     assert!(matches!(
         puller.pull_once().unwrap(),
         PullOutcome::FullSync { reason: FullSyncReason::Initial, .. }

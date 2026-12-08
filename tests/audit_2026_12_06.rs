@@ -1,8 +1,8 @@
 //! Regression tests for the 2026-12-06 ecosystem audit findings in `horon`:
 //! - #16: WAL-before-memory & rollback on disk I/O failure (EFBIG) so subsequent
-//!        Ok puts are never silently lost on reopen.
+//!   Ok puts are never silently lost on reopen.
 //! - #17: Mid-WAL corruption (single flipped bit in uncompressed or compressed
-//!        WAL) must return `CorruptedWalEntry` and NEVER truncate the file.
+//!   WAL) must return `CorruptedWalEntry` and NEVER truncate the file.
 //! - M1: Untrusted HTTP `Content-Length` must not abort/OOM.
 //! - M2: Cryptographic replication authenticity via `HmacSha256Verifier`.
 //! - M3: Tiny crafted `.htt` zstd bombs must fail cleanly without huge RAM.
@@ -361,11 +361,12 @@ fn audit_m2_replication_hmac_authenticity_enforced() {
     });
 
     let url = format!("http://{addr}/db.htt");
-    // require_https refuses plain http://
-    let mut https_only = HoronPuller::new(&url, &replica_path).with_require_https(true);
+    // HoronPuller::with_hmac_key requires https:// by default and refuses plain http://.
+    let mut https_only = HoronPuller::with_hmac_key(&url, &replica_path, key.to_vec());
     assert!(matches!(https_only.pull_once(), Err(HoronError::Config(_))));
 
-    let mut puller = HoronPuller::new(&url, &replica_path).with_hmac_sha256_key(key.to_vec());
+    let mut puller = HoronPuller::with_hmac_key(&url, &replica_path, key.to_vec())
+        .with_require_https(false);
     // 1. Unsigned full sync rejected; local file not created.
     assert!(puller.pull_once().is_err());
     assert!(!replica_path.exists());

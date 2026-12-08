@@ -43,6 +43,8 @@ fn main() {
         Some("inspect") => inspect(&args[1..]),
         Some("query") => query(&args[1..]),
         Some("pull") => pull(&args[1..]),
+        Some("fsck") => cmd_fsck(&args[1..]),
+        Some("repair") => cmd_repair(&args[1..]),
         _ => {
             eprintln!(
                 "htt — manage .htt files\n\n\
@@ -63,7 +65,9 @@ fn main() {
                  \x20                [--meaning-addressed] [--quantized]\n\
                  \x20 htt inspect    <file.htt>\n\
                  \x20 htt query      <file.htt> <key> [k]\n\
-                 \x20 htt pull       <url> <local.htt> [--watch <seconds>]\n\n\
+                 \x20 htt pull       <url> <local.htt> [--watch <seconds>]\n\
+                 \x20 htt fsck       <file.htt>\n\
+                 \x20 htt repair     <src.htt> <dst.htt>\n\n\
                  import-csv: --path-cols columns become the folder hierarchy, --dim-cols\n\
                  numeric columns become semantic dimensions (auto-normalized), all other\n\
                  columns become metadata. --label-col / --domain-col / --tag-col derive\n\
@@ -433,7 +437,7 @@ fn import_csv(args: &[String]) -> Result<(), String> {
     };
     let path_idx: Vec<usize> = path_cols.iter().map(|c| col_idx(c)).collect::<Result<_, _>>()?;
     let dim_idx: Vec<usize> = dim_cols.iter().map(|c| col_idx(c)).collect::<Result<_, _>>()?;
-    let key_idx = key_col.map(|c| col_idx(c)).transpose()?;
+    let key_idx = key_col.map(&col_idx).transpose()?;
     let topon_idx = topon_spec.as_ref().map(|s| col_idx(&s.col)).transpose()?;
 
     let topon_dims = topon_spec.as_ref().map_or(0, |s| s.dims);
@@ -1213,7 +1217,7 @@ fn import_sqlite(args: &[String]) -> Result<(), String> {
             // bundled SQLite). Users read "the first FK wins" as declaration
             // order, so iterate highest id first.
             for (_, link) in by_id.into_iter().rev() {
-                if tables.iter().any(|x| *x == link.to_table) {
+                if tables.contains(&link.to_table) {
                     parent = Some(link);
                     break;
                 }
@@ -1434,7 +1438,7 @@ fn import_sqlite(args: &[String]) -> Result<(), String> {
             if name == "__htt_rowid"
                 || info.key_cols.contains(name)
                 || info.dim_cols.contains(name)
-                || fk_cols.iter().any(|c| *c == name)
+                || fk_cols.contains(&name)
             {
                 continue;
             }
@@ -1801,6 +1805,54 @@ fn inspect(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_fsck(args: &[String]) -> Result<(), String> {
+    let path = positional(args, 0)?;
+    let report = Horon::fsck(path).map_err(|e| e.to_string())?;
+    println!("{}", path);
+    println!("  status:         {:?}", report.status);
+    println!("  format:         v{}", report.format_version);
+    println!("  file bytes:     {}", report.file_bytes);
+    println!("  snapshot nodes: {}", report.snapshot_nodes);
+    println!("  wal entries:    {}", report.valid_wal_entries);
+    println!("  wal valid end:  {}", report.wal_valid_end);
+    println!("  trailing bytes: {}", report.trailing_bytes);
+    if !report.issues.is_empty() {
+        println!("  issues ({}):", report.issues.len());
+        for issue in &report.issues {
+            println!(
+                "    [{}] offset {}: {}",
+                issue.section, issue.byte_offset, issue.detail
+            );
+        }
+    }
+    if report.is_healthy() {
+        Ok(())
+    } else {
+        Err(format!("fsck found non-healthy file ({:?})", report.status))
+    }
+}
+
+fn cmd_repair(args: &[String]) -> Result<(), String> {
+    let src = positional(args, 0)?;
+    let dst = positional(args, 1)?;
+    let report = Horon::repair(src, dst).map_err(|e| e.to_string())?;
+    println!("repaired {} -> {}", src, dst);
+    println!("  salvaged snapshot nodes: {}", report.salvaged_snapshot_nodes);
+    println!("  salvaged wal entries:    {}", report.salvaged_wal_entries);
+    println!("  live nodes written:      {}", report.live_nodes);
+    println!("  discarded bytes:         {}", report.discarded_bytes);
+    if !report.issues_encountered.is_empty() {
+        println!("  source issues ({}):", report.issues_encountered.len());
+        for issue in &report.issues_encountered {
+            println!(
+                "    [{}] offset {}: {}",
+                issue.section, issue.byte_offset, issue.detail
+            );
+        }
+    }
+    Ok(())
+}
+
 fn query(args: &[String]) -> Result<(), String> {
     let path = positional(args, 0)?;
     let key = positional(args, 1)?;
@@ -1842,8 +1894,34 @@ fn pull(args: &[String]) -> Result<(), String> {
                 .map_err(|_| format!("--watch must be a non-negative integer of seconds, got '{}'", v))
         })
         .transpose()?;
+    let ed25519_pubkey = flag_value(args, "--ed25519-pubkey");
+    let hmac_key = flag_value(args, "--hmac-key");
+    let allow_insecure = has_flag(args, "--insecure-unsigned");
 
-    let mut puller = horon::HoronPuller::new(url, local);
+    let mut puller = if let Some(pk_hex) = ed25519_pubkey {
+        let verifier = horon::Ed25519Verifier::from_hex(pk_hex).map_err(|e| e.to_string())?;
+        let p = horon::HoronPuller::new(url, local, verifier);
+        if allow_insecure {
+            p.with_require_https(false)
+        } else {
+            p
+        }
+    } else if let Some(secret) = hmac_key {
+        let p = horon::HoronPuller::with_hmac_key(url, local, secret.as_bytes().to_vec());
+        if allow_insecure {
+            p.with_require_https(false)
+        } else {
+            p
+        }
+    } else if allow_insecure {
+        horon::HoronPuller::insecure_unsigned(url, local)
+    } else {
+        return Err(
+            "refusing unsigned replication by default: pass --ed25519-pubkey <64-hex>, \
+             --hmac-key <secret>, or opt out explicitly with --insecure-unsigned"
+                .into(),
+        );
+    };
     loop {
         match puller.pull_once().map_err(|e| e.to_string())? {
             horon::PullOutcome::UpToDate { bytes } => {
@@ -1905,7 +1983,7 @@ mod tests {
         assert!(gf.exists("/courses/cbt/sub"));
         let meta = gf.get_meta("/courses/cbt").unwrap();
         assert_eq!(meta.get("name").map(String::as_str), Some("CBT Basics"));
-        assert!(meta.get("x").is_none(), "dim field must not double as metadata");
+        assert!(!meta.contains_key("x"), "dim field must not double as metadata");
         // Array scalars → leaf nodes with the scalar as payload.
         assert_eq!(gf.get("/tags/0").unwrap(), b"alpha");
         assert_eq!(gf.get("/tags/1").unwrap(), b"beta");

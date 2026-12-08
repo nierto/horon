@@ -36,7 +36,7 @@ fn config(retention: HistoryRetention) -> HoronConfig {
     }
 }
 
-fn sidecars(path: &PathBuf) -> Vec<PathBuf> {
+fn sidecars(path: &std::path::Path) -> Vec<PathBuf> {
     let dir = path.parent().unwrap();
     let stem = path.file_name().unwrap().to_str().unwrap();
     let mut out: Vec<PathBuf> = std::fs::read_dir(dir)

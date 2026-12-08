@@ -1763,7 +1763,7 @@ fn test_gacl_survives_compact_and_reopen() {
     // Reopen — GACL flag should persist in header
     {
         let gf = Horon::open(&path).unwrap();
-        assert!(gf.gacl_active() == false); // no credentials set yet
+        assert!(!gf.gacl_active()); // no credentials set yet
 
         // Set low credentials — should be denied
         gf.set_credentials(Credentials {

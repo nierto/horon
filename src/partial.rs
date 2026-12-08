@@ -71,6 +71,9 @@ pub struct SnapView {
     layout: SemLayout,
 }
 
+/// Callback computing a global Hilbert address from on-disk semantic tail bytes.
+pub(crate) type HilbertFn<'a> = &'a dyn Fn(&[u8]) -> u128;
+
 impl SnapView {
     /// Build a view over an uncompressed snapshot: structurally scan every
     /// entry recording offsets, keys, and (optionally) Hilbert addresses —
@@ -85,7 +88,7 @@ impl SnapView {
         raw_len: usize,
         node_count: usize,
         layout: SemLayout,
-        hilbert_of: Option<&dyn Fn(&[u8]) -> u128>,
+        hilbert_of: Option<HilbertFn<'_>>,
     ) -> HoronResult<Self> {
         let region = mmap
             .get(raw_start..raw_start + raw_len)
@@ -135,6 +138,14 @@ impl SnapView {
             let idx = entries.len();
             entries.push(EntryLoc { key: key.clone(), off: start, len: pos - start, hilbert });
             by_key.insert(key, idx);
+        }
+
+        if pos != raw_len {
+            return Err(HoronError::InvalidFormat(format!(
+                "snapshot section has {} unconsumed trailing bytes after scanning {} entries",
+                raw_len.saturating_sub(pos),
+                node_count
+            )));
         }
 
         Ok(Self { mmap, raw_start, entries, by_key, layout })

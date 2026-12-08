@@ -328,6 +328,10 @@ def _parse_snapshot_entries(blob: bytes, count: int, header: Header) -> List[Nod
         nodes.append(
             Node(key=key, data=data, meta=meta, semantic=semantic, internal_meta=internal)
         )
+    if cur.pos != len(blob):
+        raise HttError(
+            f"snapshot has {len(blob) - cur.pos} unconsumed trailing bytes after decoding {count} entries"
+        )
     return nodes
 
 
@@ -446,11 +450,19 @@ def read_htt(path: str) -> HttFile:
     # --- snapshot ---
     snap_byte_len = cur.u32()
     snap_node_count = cur.u32()
+    if snap_node_count != header.node_count:
+        raise HttError(
+            f"snapshot node count {snap_node_count} does not match header node_count {header.node_count}"
+        )
 
     if header.compressed and snap_byte_len > 0:
         compressed_len = cur.u32()
         frame = cur.take(compressed_len)
         body = _decompress(frame, header.algorithm or "zstd", snap_byte_len)
+        if len(body) != snap_byte_len:
+            raise HttError(
+                f"snapshot decompressed to {len(body)} bytes, header declared {snap_byte_len}"
+            )
     else:
         body = cur.take(snap_byte_len)
 

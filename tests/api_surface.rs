@@ -1,3 +1,4 @@
+#![allow(clippy::type_complexity)]
 //! API-surface lockfile: everything a user of this crate needs is nameable
 //! through this crate alone, with signatures recorded here.
 //!

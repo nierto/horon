@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.19.0 - 2026-12-08
+
+### Security & Durability
+
+- **Fixed concurrent `purge` vs writer corruption race:** `purge_matching` now holds the WAL mutex continuously across live-key collection, GACL verification, removal, atomic compaction rewrite, history scrub, and rename — eliminating the window that previously produced WAL sequence gaps and unopenable files under concurrent writes (`tests/round2_hardening.rs`).
+- **Bounded decoded-memory budget (blocks 270 KB → 3.2 GB OOM bombs):** `snapshot::read_snapshot` and `scan_wal_from` now enforce pre-decompression and per-entry decoded-memory budgets (`256×` on-disk size above a 32 MiB small-file floor, plus tightened `256×` zstd expansion cap), rejecting quantized 255-dim expansion, tiny-entry floods, and WAL-block floods cleanly in O(1) before allocating gigabytes.
+- **Sealed snapshot header against silent entry drop (v1–v4 backward-compatible):** `read_snapshot`, `SnapView::scan`, `Horon::open`, `HoronReader`, `HoronHistory`, `pull`, and both independent conformance readers (`readers/js/htt_reader.mjs`, `readers/python/htt_reader.py`) now enforce `snap_node_count == header.node_count` (bound by `header_crc`) AND exact cursor exhaustion (`cursor == raw_data.len()`), preventing 1–16 silent entry drops with zero format break (15/15 corpus files remain byte-identical).
+- **Eliminated remaining lenient `WalEntry::read_from` production call sites:** upgraded compaction, archival, history, and replication scanners to `WalEntry::read_from_detailed` and `wal::read_wal_block_detailed`.
+- **Safe-by-default signed & anti-rollback replication (`pull`):**
+  - Added constant-time RFC 8032 `Ed25519Verifier` (`ed25519-dalek` strict verification), `sign_full_ed25519`, `sign_tail_ed25519`, and C2SP-style `SignedCheckpoint` (`to_note` / `from_note` / `verify`).
+  - Added persistent monotonic `(epoch, next_seq)` anti-rollback watermarking (`<local>.pull.state`) blocking old-snapshot replay attacks across restarts.
+  - `HoronPuller::new`, `with_ed25519_key`, and `with_hmac_key` now require `https://` + cryptographic verification + anti-rollback by default; plaintext unsigned pulls require explicit `HoronPuller::insecure_unsigned` (and `--insecure-unsigned` on `htt pull`).
+  - Minor bump (`0.18.2 → 0.19.0`) properly versions the `GetResponse.signature` field and `HoronPuller::new` signature under SemVer.
+
+### Added
+
+- **Read-only `fsck` & non-destructive `repair` (`fsck` module + `htt fsck` / `htt repair`):** `Horon::fsck` inspects header, bounds, snapshot, and WAL without mutating the file; `Horon::repair` salvages the valid snapshot and longest valid contiguous WAL prefix into a fresh atomically-written, post-verified `.htt` file without touching the source.
+- **Deterministic byte-granularity power-cut crash-point suite (`tests/crash_points.rs`):** verifies 0 lost acknowledged writes across every single byte offset of uncompressed and compressed WAL writes plus interrupted compaction tempfiles.
+- **GACL-enforced two-stage stratified queries & Pareto frontier:** `Horon::query_stratified` and `Horon::pareto_frontier` (backed by `horon-engine 0.12.0`) filter unauthorized nodes before candidate hashing or scoring.
+- **MSRV declared:** `rust-version = "1.89"`, enforced in CI alongside `cargo clippy --all-targets --all-features -- -D warnings`.
+
 ## 0.18.2 - 2026-12-07
 
 ### Security & Durability

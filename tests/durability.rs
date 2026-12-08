@@ -111,7 +111,7 @@ fn wal_scan_stops_cleanly_at_garbage_tail() {
     write_n_entries(&path, 10);
 
     let mut bytes = std::fs::read(&path).unwrap();
-    bytes.extend(std::iter::repeat(0xAB).take(64));
+    bytes.extend(std::iter::repeat_n(0xAB, 64));
     std::fs::write(&path, &bytes).unwrap();
 
     assert_eq!(count_entries(&path), 10, "garbage tail must truncate, not corrupt or fail open");

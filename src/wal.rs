@@ -526,11 +526,13 @@ fn read_insert_body<R: Read>(
     })
 }
 
+type UpdateBody = (Vec<u8>, Vec<(String, String)>);
+
 /// Read UPDATE body fields.
 fn read_update_body<R: Read>(
     r: &mut R,
     body: &mut Vec<u8>,
-) -> HoronResult<(Vec<u8>, Vec<(String, String)>)> {
+) -> HoronResult<UpdateBody> {
     let mut buf2 = [0u8; 2];
     let mut buf4 = [0u8; 4];
 

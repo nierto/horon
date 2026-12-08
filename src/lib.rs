@@ -43,6 +43,7 @@ pub mod wal;
 pub mod compression;
 pub mod gacl;
 pub mod file;
+pub mod fsck;
 pub mod hilbert;
 pub mod history;
 pub mod partial;
@@ -57,18 +58,24 @@ pub use error::{HoronError, HoronResult};
 // `Horon::store()`, the error payload carried by `HoronError::Store`,
 // the outlier record returned by `Horon::find_outliers`, and the semantic
 // concept disk. Users never have to name the engine crate.
-pub use horon_engine::{SemanticDisk, SemanticOutlier, Store, StoreError};
+pub use horon_engine::{
+    AggregationNorm, AxisObjective, MetaPredicate, ObjectiveDirection, QueryReceipt,
+    RankedCandidate, SemanticDisk, SemanticOutlier, Store, StoreError, StratifiedQuery,
+    StratifiedQueryResponse,
+};
 pub use gacl::{Credentials, AccessBand, NodeAccessBands};
 pub use file::{
     AutoCompactMode, DurabilityMode, HistoryRetention, Horon, HoronConfig, HoronReader,
     PurgeReport, ReaderMode, RefreshOutcome, WalTail,
 };
+pub use fsck::{fsck_file, repair_file, FsckIssue, FsckReport, FsckStatus, RepairReport};
 pub use history::{DeltaKind, EpochInfo, HoronHistory, HoronStateView, KeyDelta, StateNode};
 pub use quant::SemLayout;
 pub use pull::{
-    sign_full_hmac_sha256, sign_tail_hmac_sha256, FullSyncReason, GetResponse, HeadResponse,
-    HmacSha256Verifier, HoronPuller, HttpRangeTransport, PullOutcome, ReplicaVerifier,
-    StdHttpTransport, DEFAULT_MAX_HTTP_BODY_BYTES,
+    sign_full_ed25519, sign_full_hmac_sha256, sign_tail_ed25519, sign_tail_hmac_sha256,
+    Ed25519Verifier, FullSyncReason, GetResponse, HeadResponse, HmacSha256Verifier, HoronPuller,
+    HttpRangeTransport, PullOutcome, ReplicaVerifier, SignedCheckpoint, StdHttpTransport,
+    DEFAULT_MAX_HTTP_BODY_BYTES,
 };
 pub use wal::{WalEntry, WalPayload};
 #[cfg(feature = "topon")]
