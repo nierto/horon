@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.20.0 - 2026-12-13
+
+### Breaking / Changed
+
+- **`g_math` 0.7.8 → 0.8.0, `horon-engine` 0.12.0 → 0.13.0, and optional `topon` 0.4 → 0.5.0:** unifies the entire stack onto a single `g_math 0.8.0` dependency (`cargo tree --all-features`). Callers passing `g_math::fixed_point::Q64_64` or `horon_engine` types must upgrade to `g_math 0.8` together.
+- **Zero `.htt` format break:** all 15/15 conformance corpus files regenerate byte-identically and all golden determinism CRCs are unchanged.
+- **Browser viewer WASM rebuilt (`horon-viewer-wasm` `0.20.0`):** verified across all corpus fixtures via `viewer/verify_wasm.mjs`.
+
 ## 0.19.0 - 2026-12-08
 
 ### Security & Durability

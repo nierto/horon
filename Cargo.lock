@@ -416,9 +416,9 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "g_math"
-version = "0.7.8"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ab14e26c36b6cdd1a747d0e03a02bbbf44540e6656f14b9dd542a32d6ed68b5"
+checksum = "317f4e8786f16891d1994a93a218447847ed0c1e533b9ccd0f4c5ce2620d6579"
 dependencies = [
  "num-bigint",
  "num-integer",
@@ -536,7 +536,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "horon"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "crc32fast",
  "criterion",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "horon-engine"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "dashmap",
  "g_math",
@@ -1132,9 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "topon"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db323422ad492301f1a7642a34afc4b7993aa4ecef2422d936732bc82465b9ab"
+version = "0.5.0"
 dependencies = [
  "g_math",
 ]

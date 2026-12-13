@@ -73,9 +73,9 @@ dependencies = [
 
 [[package]]
 name = "g_math"
-version = "0.7.7"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "093b43b978fb3b942cd5928ca4a45a2a369efced063caa7360f6030f71c8a242"
+checksum = "317f4e8786f16891d1994a93a218447847ed0c1e533b9ccd0f4c5ce2620d6579"
 dependencies = [
  "num-bigint",
  "num-integer",
@@ -107,7 +107,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "horon-engine"
-version = "0.10.0"
+version = "0.13.0"
 dependencies = [
  "dashmap",
  "g_math",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "horon-viewer-wasm"
-version = "0.17.0"
+version = "0.20.0"
 dependencies = [
  "g_math",
  "horon-engine",
