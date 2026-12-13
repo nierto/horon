@@ -63,9 +63,11 @@ fn config_lazy_semantics(sem: u8) -> HoronConfig {
 /// Each dim is i128 LE Q64.64 — we just convert to f64 for comparison.
 fn semantic_bytes_to_f64(bytes: &[u8]) -> Vec<f64> {
     bytes
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .map(|chunk| {
-            let raw = i128::from_le_bytes(chunk.try_into().unwrap());
+            let raw = i128::from_le_bytes(*chunk);
             // Q64.64: divide by 2^64
             raw as f64 / (1u128 << 64) as f64
         })
