@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.21.0 - 2026-12-14
+
+### Added
+
+- **Hybrid Post-Quantum Cryptography (`pq` module — `Ed25519 + NIST FIPS 204 ML-DSA-65` + `SHA3-256`):**
+  - Implements deterministic dual signing (`ed25519-dalek` + `ml-dsa 0.1.2` `MlDsa65` with FIPS 204 context `HORON-PQC-REPL-V1`) and strict fail-closed dual verification (BOTH `Ed25519::verify_strict` AND `MlDsa65::verify_with_context` must pass — a single-bit flip in either component fails closed).
+  - Canonical `geomesh-pq` / Geodineum wire encoding (zero-dependency RFC 4648 standard Base64, plus hex fallback):
+    - Signing seed (`64 B` = `32B Ed25519 || 32B ML-DSA-65`): `gss1:<base64>`
+    - Verifying key (`1,984 B` = `32B Ed25519 || 1952B ML-DSA-65`, `HYBRID_PQ_PK_LEN`): `gsp1:<base64>`
+    - Hybrid signature (`3,373 B` = `64B Ed25519 || 3309B ML-DSA-65`, `HYBRID_PQ_SIG_LEN`): `gsg1:<base64>`
+  - Public replication API at crate root (`horon::*`): `sign_full_hybrid_pqc`, `sign_tail_hybrid_pqc`, `hybrid_pqc_public_key_from_seed`, `parse_hybrid_pqc_pubkey`, `parse_hybrid_pqc_sig_header`, `HoronPuller::with_hybrid_pq_public_key`, plus `HybridPqVerifier`, `MlDsa65Verifier`, `HmacSha3_256Verifier`, `PqSigningKeypair` (including deterministic `derive_from_ed25519`), and `PqVerifyingKey`.
+  - **Zero-downtime dual-header replication transition:** servers may emit both `ed25519=<128-hex>` and `hybrid-pqc=gsg1:<base64>` (comma-separated or multi-value `X-Horon-Signature` headers) during rollout. Legacy `Ed25519Verifier` pullers read `ed25519=`; `HybridPqVerifier` pullers strictly require `hybrid-pqc=` and fail closed against legacy-only downgrade headers. HTTP response header buffer remains `64 KiB` (`4×` above the `~4.5 KiB` base64 hybrid signature overhead).
+- **Post-Quantum Signed Checkpoints (`horon-checkpoint-v2`) & Lossless `.htt` PQ Auto-Converter:**
+  - Added `PqSignedCheckpoint` (`horon-checkpoint-v2`, C2SP-style signed note binding `origin`, `scheme`, `key_id`, `epoch`, `next_seq`, `format_version`, `node_count`, `bytes`, `sha256`, and `sha3_256` under `hybrid-pqc=gsg1:...`) and unified `CheckpointEnvelope` parser accepting both legacy `horon-checkpoint-v1` and `horon-checkpoint-v2`.
+  - Added atomic, idempotent, lossless `.htt` PQ auto-conversion via `pq_upgrade_file`, `Horon::upgrade_to_pq`, `Horon::seal_pq_checkpoint`, `Horon::next_seq`, and `HoronConfig::pq_auto_upgrade`:
+    - Verifies `fsck_file == Healthy` and (when `legacy_ed25519_pubkey` is supplied) verifies existing `horon-checkpoint-v1` Ed25519 signatures first (refusing to re-sign tampered legacy files).
+    - Keeps `v2`–`v4` `.htt` files 100% byte-identical (preserving all nodes, metadata, semantic vectors, `.hNNNNNN` history sidecars, `epoch`, and `next_seq`), backing up any replaced legacy v1 checkpoint to `.legacy-v1.bak`.
+    - Atomically upgrades legacy pre-CRC32 `v1` `.htt` files to `v2` via sibling temp file + `fsync` + `fsck` + full data/metadata/semantic/`epoch`/`next_seq` equivalence check + atomic `rename`, then seals with `horon-checkpoint-v2`.
+- **`htt` CLI PQC commands & flags (`--features import`):**
+  - `htt keygen --hybrid-pq [--out <keyfile>]` (and `htt pq-keygen <out.key>`), writing `0600` keyfiles on Unix and printing `gss1:` / `gsp1:` keys.
+  - `htt pull <url> <local.htt> --hybrid-pq-pubkey <gsp1:...|3968-hex|file>` (plus `--mldsa65-pubkey`, `--hmac-sha3-key`; keeps `--ed25519-pubkey`, `--hmac-key`, `--insecure-unsigned` for transitional backward compatibility).
+  - `htt upgrade-pq <file.htt> --pq-key <gss1:...|keyfile|hex> [--origin <name>] [--legacy-ed25519-pubkey <64-hex>] [--require-legacy-sig]`
+  - `htt verify-pq <file.htt> --pq-pubkey <gsp1:...|pubfile|hex> [--origin <name>]`
+- **Deterministic golden PQC test vectors (`tests/golden_pqc_vectors.json` + `tests/pqc_golden.rs`):** pinned `seed = [42u8; 64]` (`key_id = 17e318dd58b405a9`) full + tail signatures plus end-to-end dual-header, single-bit Ed25519 tamper, single-bit ML-DSA-65 tamper, anti-downgrade, and anti-rollback tests for cross-repo CI verification (`horon-memory`, `Geo`).
+
+### Unchanged / Compatibility
+
+- **Zero `.htt` binary format break & zero GACL changes:** all 4 golden determinism CRCs and all 15/15 conformance corpus files remain byte-identical.
+- **`horon-engine 0.13.1` & `topon 0.5.0` unchanged:** `horon-engine` already uses only quantum-resistant `sha3 = "0.10"` (zero asymmetric crypto), and `topon` contains zero cryptography. MSRV remains Rust `1.89` (`ml-dsa 0.1.2` requires Rust `1.87`).
+
 ## 0.20.1 - 2026-12-14
 
 ### Fixed

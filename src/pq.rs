@@ -183,7 +183,7 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 /// Decode a hexadecimal string into raw bytes.
 pub(crate) fn hex_decode_vec(hex: &str) -> Option<Vec<u8>> {
     let bytes = hex.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if (bytes.len() & 1) != 0 {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
@@ -267,12 +267,12 @@ pub(crate) fn b64_decode(input: &str) -> Option<Vec<u8>> {
         return Some(Vec::new());
     }
     let trimmed_len = if bytes.ends_with(b"==") {
-        if bytes.len() % 4 != 0 {
+        if (bytes.len() & 3) != 0 {
             return None;
         }
         bytes.len() - 2
     } else if bytes.ends_with(b"=") {
-        if bytes.len() % 4 != 0 {
+        if (bytes.len() & 3) != 0 {
             return None;
         }
         bytes.len() - 1
@@ -2142,10 +2142,8 @@ fn parse_healthy_htt_full(path: &Path) -> HoronResult<ParsedHealthyHtt> {
                     node.semantic_coords = coords;
                 }
             }
-            (OP_EPOCH, WalPayload::Epoch { epoch_id, .. }) => {
-                if epoch_id > highest_epoch {
-                    highest_epoch = epoch_id;
-                }
+            (OP_EPOCH, WalPayload::Epoch { epoch_id, .. }) if epoch_id > highest_epoch => {
+                highest_epoch = epoch_id;
             }
             _ => {}
         }
