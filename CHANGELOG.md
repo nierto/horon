@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.20.1 - 2026-12-14
+
+### Fixed
+
+- **Green CI release (`horon-engine 0.13.1`, `topon 0.5` from crates.io):** removed temporary local `path = "../topon"` from `Cargo.toml`, resolved Rust 1.100 `clippy::chunks_exact_to_as_chunks` and redundant `package.homepage`, so all CI legs (`x86-64`, `arm64`, `msrv` 1.89.0, `readers` Python/JS/live differential oracle) pass green on the release tag.
+
 ## 0.20.0 - 2026-12-13
 
 ### Breaking / Changed

@@ -107,7 +107,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "horon-engine"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "dashmap",
  "g_math",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "horon-viewer-wasm"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "g_math",
  "horon-engine",
