@@ -1,6 +1,6 @@
 [package]
 name = "horon"
-version = "0.20.1"
+version = "0.21.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Horon - deterministic hierarchical data store in a single .htt file, with WAL durability, compression, and geometric access control"

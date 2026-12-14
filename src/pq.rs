@@ -1,42 +1,38 @@
-//! Post-Quantum Cryptography (NIST FIPS 204 ML-DSA-65 + SHA3-256 + Hybrid
-//! Ed25519/ML-DSA-65) and lossless, atomic `.htt` PQ auto-conversion.
+//! Post-Quantum Cryptography (Hybrid `Ed25519 + NIST FIPS 204 ML-DSA-65`) and
+//! lossless, atomic `.htt` PQ auto-conversion.
 //!
-//! ## Cryptographic Architecture
+//! ## Wire Compatibility (`geomesh-pq` / `GeoGovernor` / `geodineum-mailbak`)
 //!
-//! Horon uses a **defense-in-depth hybrid** signature scheme by default:
+//! All key and signature layouts match the Geodineum ecosystem PQC standard
+//! bit-for-bit:
 //!
-//! 1. **Hybrid `Ed25519 + ML-DSA-65` (`hybrid-ed25519-mldsa65`)**:
-//!    - 64-byte compact secret seed (`ed25519_seed[32] || mldsa65_seed[32]`)
-//!    - 1,984-byte verifying key (`ed25519_pk[32] || mldsa65_pk[1952]`)
-//!    - 3,373-byte signature (`ed25519_sig[64] || mldsa65_sig[3309]`)
-//!    - **Both** components must verify strictly — secure as long as *either*
-//!      classical RFC 8032 Ed25519 *or* lattice-based NIST FIPS 204 ML-DSA-65
-//!      remains unbroken.
-//! 2. **Pure `ML-DSA-65` (`ml-dsa-65`)**:
-//!    - 32-byte seed → 1,952-byte verifying key, 3,309-byte deterministic FIPS 204
-//!      signature.
-//! 3. **Pure `HMAC-SHA3-256` (`hmac-sha3-256`)**:
-//!    - Symmetric Keccak-based MAC fallback (32-byte tag) with 128-bit quantum
-//!      security against Grover's algorithm.
+//! - **Signing seed (`64 B`)**: `ed25519_seed[32] || mldsa65_seed[32]`, encoded
+//!   as `gss1:<standard-base64>` (or 128-char hex).
+//! - **Verifying key (`1,984 B`)**: `ed25519_pk[32] || mldsa65_pk[1952]`,
+//!   encoded as `gsp1:<standard-base64>` (or 3,968-char hex).
+//! - **Hybrid signature (`3,373 B`)**: `ed25519_sig[64] || mldsa65_sig[3309]`,
+//!   encoded as `gsg1:<standard-base64>` (or 6,746-char hex).
+//! - **Deterministic FIPS 204 signing**: `ed.sign(msg)` +
+//!   `ml.expanded_key().sign_deterministic(msg, b"HORON-PQC-REPL-V1")`.
+//! - **Strict dual verification**: BOTH `Ed25519::verify_strict` AND
+//!   `MlDsa65::verify_with_context` MUST pass — a single-bit flip in either
+//!   component fails closed.
+//! - **HTTP Replication (`X-Horon-Signature`)**:
+//!   - Full snapshot: `b"horon-full-hybrid-pqc-v1:" || SHA256(bytes)`
+//!   - WAL tail: `b"horon-tail-hybrid-pqc-v1:" || offset.to_le_bytes() || SHA256(tail_bytes)`
+//!   - Header value: `hybrid-pqc=gsg1:<base64>` (servers may also emit a
+//!     comma-separated dual transition header `ed25519=<128-hex>, hybrid-pqc=gsg1:<b64>`;
+//!     `HybridPqVerifier` strictly requires `hybrid-pqc=` and refuses downgrade
+//!     to `ed25519=`-only headers).
 //!
 //! ## Lossless `.htt` PQ Auto-Converter
 //!
 //! Existing `.htt` files (v1–v4, unsigned or accompanied by a legacy
 //! `horon-checkpoint-v1` Ed25519 checkpoint) can be upgraded automatically on
-//! open (`HoronConfig::pq_auto_upgrade`) or explicitly via [`pq_upgrade_file`]:
-//!
-//! - Verifies full structural & checksum integrity (`fsck_file == Healthy`)
-//!   before touching anything.
-//! - If a legacy `horon-checkpoint-v1` exists and `legacy_ed25519_pubkey` is
-//!   configured, verifies the legacy Ed25519 signature first (fail-closed: a
-//!   tampered legacy file is NEVER silently re-signed).
-//! - For legacy `v1` files (pre-CRC32 snapshot), atomically converts to `v2`
-//!   via sibling temp file + `fsync` + post-write `fsck` + `rename`, preserving
-//!   100% identical keys, values, metadata, semantic coordinates, `epoch`, and
-//!   `next_seq`. For `v2`–`v4` files, zero bytes of the `.htt` file change.
-//! - Atomically emits a verified `horon-checkpoint-v2` C2SP signed note binding
-//!   `origin`, `epoch`, `next_seq`, `file_bytes`, `format_version`,
-//!   `node_count`, `sha256`, and `sha3_256` under `hybrid-ed25519-mldsa65`.
+//! open (`HoronConfig::pq_auto_upgrade`) or explicitly via [`pq_upgrade_file`],
+//! preserving 100% identical data, metadata, semantic vectors, `epoch`, and
+//! `next_seq` while atomically emitting a verified `horon-checkpoint-v2` C2SP
+//! signed note (`gsg1:` + SHA-256 + SHA3-256).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -67,12 +63,25 @@ use crate::quant::SemLayout;
 use crate::snapshot::{self, NodeEntry};
 use crate::wal::{self, WalBlockReadStatus, WalEntry, WalPayload, WalReadStatus};
 
-/// Wire identifier for hybrid Ed25519 + ML-DSA-65 signatures.
+/// Canonical HTTP header scheme token for hybrid `Ed25519 + ML-DSA-65`.
+pub const ALG_HYBRID_PQC: &str = "hybrid-pqc";
+/// Canonical wire identifier for hybrid `Ed25519 + ML-DSA-65` checkpoints.
 pub const ALG_HYBRID_ED25519_MLDSA65: &str = "hybrid-ed25519-mldsa65";
 /// Wire identifier for pure NIST FIPS 204 ML-DSA-65 signatures.
 pub const ALG_MLDSA65: &str = "ml-dsa-65";
 /// Wire identifier for symmetric HMAC-SHA3-256 authentication.
 pub const ALG_HMAC_SHA3_256: &str = "hmac-sha3-256";
+
+/// NIST FIPS 204 ML-DSA-65 domain separation context for Horon replication &
+/// checkpoints (`geomesh-pq` / `horon-memory` interop standard).
+pub const HORON_PQC_REPL_CTX: &[u8] = b"HORON-PQC-REPL-V1";
+
+/// Geodineum PQC signing seed wire prefix (`gss1:<standard-base64(64B)>`).
+pub const PREFIX_GSS1: &str = "gss1:";
+/// Geodineum PQC verifying key wire prefix (`gsp1:<standard-base64(1984B)>`).
+pub const PREFIX_GSP1: &str = "gsp1:";
+/// Geodineum PQC hybrid signature wire prefix (`gsg1:<standard-base64(3373B)>`).
+pub const PREFIX_GSG1: &str = "gsg1:";
 
 /// Raw Ed25519 seed length in bytes.
 pub const ED25519_SEED_LEN: usize = 32;
@@ -88,18 +97,22 @@ pub const MLDSA65_PK_LEN: usize = 1952;
 /// Encoded ML-DSA-65 signature length in bytes (FIPS 204).
 pub const MLDSA65_SIG_LEN: usize = 3309;
 
-/// Combined hybrid secret seed length (`ed25519[32] || mldsa65[32]`).
+/// Combined hybrid secret seed length (`ed25519[32] || mldsa65[32]` = 64 B).
 pub const HYBRID_SEED_LEN: usize = ED25519_SEED_LEN + MLDSA65_SEED_LEN;
-/// Combined hybrid verifying key length (`ed25519[32] || mldsa65[1952]`).
+/// Combined hybrid verifying key length (`ed25519[32] || mldsa65[1952]` = 1,984 B).
 pub const HYBRID_PK_LEN: usize = ED25519_PK_LEN + MLDSA65_PK_LEN;
-/// Combined hybrid signature length (`ed25519[64] || mldsa65[3309]`).
+/// Alias matching the Geodineum PQC specification (`1,984` bytes).
+pub const HYBRID_PQ_PK_LEN: usize = HYBRID_PK_LEN;
+/// Combined hybrid signature length (`ed25519[64] || mldsa65[3309]` = 3,373 B).
 pub const HYBRID_SIG_LEN: usize = ED25519_SIG_LEN + MLDSA65_SIG_LEN;
+/// Alias matching the Geodineum PQC specification (`3,373` bytes).
+pub const HYBRID_PQ_SIG_LEN: usize = HYBRID_SIG_LEN;
 
 /// SHA3-256 Keccak rate (block size in bytes) for RFC 2104 HMAC-SHA3-256.
 const SHA3_256_BLOCK_LEN: usize = 136;
 
 // ---------------------------------------------------------------------------
-// Core hash, MAC, and constant-time utilities
+// Core hash, MAC, Base64 (RFC 4648 STANDARD), Hex, and constant-time utils
 // ---------------------------------------------------------------------------
 
 /// Compute a 32-byte FIPS 202 SHA3-256 digest.
@@ -201,6 +214,111 @@ fn hex_decode_fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
     v.try_into().ok()
 }
 
+/// Strict RFC 4648 standard Base64 encoder (bit-exact match with
+/// `base64::engine::general_purpose::STANDARD`).
+pub(crate) fn b64_encode(input: &[u8]) -> String {
+    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
+        out.push(ALPHA[((n >> 6) & 0x3f) as usize] as char);
+        out.push(ALPHA[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
+            out.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(ALPHA[((n >> 18) & 0x3f) as usize] as char);
+            out.push(ALPHA[((n >> 12) & 0x3f) as usize] as char);
+            out.push(ALPHA[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Strict RFC 4648 standard Base64 decoder (rejects non-canonical trailing bits
+/// and invalid characters; accepts padded standard Base64 and unpadded cleanly).
+pub(crate) fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let bytes = input.trim().as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let trimmed_len = if bytes.ends_with(b"==") {
+        if bytes.len() % 4 != 0 {
+            return None;
+        }
+        bytes.len() - 2
+    } else if bytes.ends_with(b"=") {
+        if bytes.len() % 4 != 0 {
+            return None;
+        }
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
+    let rem = trimmed_len % 4;
+    if rem == 1 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((trimmed_len / 4) * 3 + rem.saturating_sub(1));
+    let full = trimmed_len - rem;
+    let mut i = 0;
+    while i < full {
+        let a = val(bytes[i])? as u32;
+        let b = val(bytes[i + 1])? as u32;
+        let c = val(bytes[i + 2])? as u32;
+        let d = val(bytes[i + 3])? as u32;
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+    if rem == 2 {
+        let a = val(bytes[i])? as u32;
+        let b = val(bytes[i + 1])? as u32;
+        if (b & 0x0f) != 0 {
+            return None; // non-canonical trailing bits
+        }
+        out.push(((a << 2) | (b >> 4)) as u8);
+    } else if rem == 3 {
+        let a = val(bytes[i])? as u32;
+        let b = val(bytes[i + 1])? as u32;
+        let c = val(bytes[i + 2])? as u32;
+        if (c & 0x03) != 0 {
+            return None; // non-canonical trailing bits
+        }
+        let n = (a << 12) | (b << 6) | c;
+        out.push(((n >> 10) & 0xff) as u8);
+        out.push(((n >> 2) & 0xff) as u8);
+    }
+    Some(out)
+}
+
 // ---------------------------------------------------------------------------
 // Hybrid Ed25519 + ML-DSA-65 Keypair, Verifying Key, and Signature
 // ---------------------------------------------------------------------------
@@ -208,6 +326,8 @@ fn hex_decode_fixed<const N: usize>(hex: &str) -> Option<[u8; N]> {
 /// Hybrid `Ed25519 + ML-DSA-65` signing keypair stored as two compact 32-byte
 /// seeds (64 bytes total).
 ///
+/// Wire encoding matches `geomesh-pq` / `geodineum-mailbak`:
+/// `gss1:<standard-base64(ed25519_seed[32] || mldsa65_seed[32])>`.
 /// The `Debug` implementation intentionally redacts secret seed material.
 #[derive(Clone)]
 pub struct PqSigningKeypair {
@@ -293,19 +413,51 @@ impl PqSigningKeypair {
         &self.mldsa65_seed
     }
 
+    /// Encode the 64-byte hybrid seed in canonical `geomesh-pq` `gss1:<b64>` format.
+    pub fn to_gss1(&self) -> String {
+        format!("{}{}", PREFIX_GSS1, b64_encode(&self.to_hybrid_seed()))
+    }
+
+    /// Decode a canonical `gss1:<base64>` 64-byte signing seed.
+    pub fn from_gss1(s: &str) -> HoronResult<Self> {
+        let b64 = s.trim().strip_prefix(PREFIX_GSS1).ok_or_else(|| {
+            HoronError::Config("expected gss1:<base64> hybrid PQ signing key".into())
+        })?;
+        let raw = b64_decode(b64).ok_or_else(|| {
+            HoronError::Config("invalid base64 in gss1 signing key".into())
+        })?;
+        let seed: [u8; HYBRID_SEED_LEN] = raw.try_into().map_err(|_| {
+            HoronError::Config(format!(
+                "gss1 signing key must decode to {} bytes",
+                HYBRID_SEED_LEN
+            ))
+        })?;
+        Ok(Self::from_hybrid_seed(seed))
+    }
+
     /// Encode the 64-byte hybrid seed as a 128-character lowercase hex string.
     pub fn to_seed_hex(&self) -> String {
         hex_encode(&self.to_hybrid_seed())
     }
 
-    /// Parse a 128-character hex seed (or a `horon-pq-key-v1` text block).
+    /// Parse a `gss1:<base64>` seed, a 128-character hex seed, or a
+    /// `horon-pq-key-v1` text block (`signing_key=gss1:...` or `seed_hex=...`).
     pub fn from_seed_text(text: &str) -> HoronResult<Self> {
         let trimmed = text.trim();
+        if let Some(gss) = trimmed
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("signing_key="))
+        {
+            return Self::from_gss1(gss.trim());
+        }
         if let Some(seed_line) = trimmed
             .lines()
             .find_map(|l| l.trim().strip_prefix("seed_hex="))
         {
             return Self::from_seed_hex(seed_line.trim());
+        }
+        if trimmed.starts_with(PREFIX_GSS1) {
+            return Self::from_gss1(trimmed);
         }
         Self::from_seed_hex(trimmed)
     }
@@ -314,21 +466,21 @@ impl PqSigningKeypair {
     pub fn from_seed_hex(hex: &str) -> HoronResult<Self> {
         let raw = hex_decode_fixed::<HYBRID_SEED_LEN>(hex.trim()).ok_or_else(|| {
             HoronError::Config(
-                "hybrid PQ signing seed must be 128 hex characters (64 bytes)".into(),
+                "hybrid PQ signing seed must be gss1:<b64> or 128 hex characters (64 bytes)".into(),
             )
         })?;
         Ok(Self::from_hybrid_seed(raw))
     }
 
-    /// Serialize to a human-inspectable `horon-pq-key-v1` text keyfile containing
-    /// the key fingerprint, public verifying key, and secret seed.
+    /// Serialize to a human-inspectable `horon-pq-key-v1` text keyfile using
+    /// canonical `gss1:` / `gsp1:` wire prefixes.
     pub fn to_keyfile_text(&self) -> String {
         let vk = self.verifying_key();
         format!(
-            "horon-pq-key-v1\nkey_id={}\npublic_key={}\nseed_hex={}\n",
+            "horon-pq-key-v1\nkey_id={}\npublic_key={}\nsigning_key={}\n",
             vk.key_id(),
-            vk.to_compact_string(),
-            self.to_seed_hex()
+            vk.to_gsp1(),
+            self.to_gss1()
         )
     }
 
@@ -344,29 +496,48 @@ impl PqSigningKeypair {
         }
     }
 
-    /// Produce a deterministic hybrid `Ed25519 + ML-DSA-65` signature over `msg`.
+    /// Produce a deterministic hybrid `Ed25519 + ML-DSA-65` signature over
+    /// `msg` using the canonical Horon PQC context [`HORON_PQC_REPL_CTX`].
     pub fn sign_hybrid(&self, msg: &[u8]) -> HoronResult<HybridPqSignature> {
+        self.sign_hybrid_with_context(msg, HORON_PQC_REPL_CTX)
+    }
+
+    /// Produce a deterministic hybrid `Ed25519 + ML-DSA-65` signature over
+    /// `msg` with explicit NIST FIPS 204 ML-DSA-65 context `ctx`.
+    pub fn sign_hybrid_with_context(
+        &self,
+        msg: &[u8],
+        ctx: &[u8],
+    ) -> HoronResult<HybridPqSignature> {
         let ed_sk = EdSigningKey::from_bytes(&self.ed25519_seed);
         let ed_sig = ed_sk.sign(msg).to_bytes();
-        let pq_sig = self.sign_mldsa65(msg)?;
+        let pq_sig = self.sign_mldsa65_with_context(msg, ctx)?;
         Ok(HybridPqSignature {
             ed25519: ed_sig,
             mldsa65: pq_sig,
         })
     }
 
-    /// Produce a deterministic FIPS 204 `ML-DSA-65` signature (3,309 bytes) over `msg`.
+    /// Produce a deterministic FIPS 204 `ML-DSA-65` signature (3,309 bytes)
+    /// over `msg` using [`HORON_PQC_REPL_CTX`].
     pub fn sign_mldsa65(&self, msg: &[u8]) -> HoronResult<Vec<u8>> {
+        self.sign_mldsa65_with_context(msg, HORON_PQC_REPL_CTX)
+    }
+
+    /// Produce a deterministic FIPS 204 `ML-DSA-65` signature (3,309 bytes)
+    /// over `msg` with explicit FIPS 204 context `ctx`.
+    pub fn sign_mldsa65_with_context(&self, msg: &[u8], ctx: &[u8]) -> HoronResult<Vec<u8>> {
         let pq_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&self.mldsa65_seed.into());
         let sig = pq_sk
             .expanded_key()
-            .sign_deterministic(msg, b"")
+            .sign_deterministic(msg, ctx)
             .map_err(|e| HoronError::Config(format!("ML-DSA-65 signing failed: {}", e)))?;
         Ok(sig.encode().to_vec())
     }
 }
 
-/// Public verifying key for hybrid `Ed25519 + ML-DSA-65` signatures.
+/// Public verifying key for hybrid `Ed25519 + ML-DSA-65` signatures
+/// (`1,984` raw bytes = `32B Ed25519 || 1952B ML-DSA-65`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqVerifyingKey {
     /// 32-byte RFC 8032 Ed25519 public key.
@@ -378,10 +549,7 @@ pub struct PqVerifyingKey {
 impl PqVerifyingKey {
     /// Construct and validate a hybrid verifying key from its Ed25519 and
     /// ML-DSA-65 public components.
-    pub fn from_parts(
-        ed25519: [u8; ED25519_PK_LEN],
-        mldsa65: Vec<u8>,
-    ) -> HoronResult<Self> {
+    pub fn from_parts(ed25519: [u8; ED25519_PK_LEN], mldsa65: Vec<u8>) -> HoronResult<Self> {
         EdVerifyingKey::from_bytes(&ed25519)
             .map_err(|e| HoronError::Config(format!("invalid Ed25519 verifying key: {}", e)))?;
         validate_mldsa65_pubkey(&mldsa65)?;
@@ -431,18 +599,30 @@ impl PqVerifyingKey {
         hex_encode(&digest[..8])
     }
 
-    /// Encode as `hybrid-ed25519-mldsa65:<64-hex>:<3904-hex>`.
-    pub fn to_compact_string(&self) -> String {
-        format!(
-            "{}:{}:{}",
-            ALG_HYBRID_ED25519_MLDSA65,
-            hex_encode(&self.ed25519),
-            hex_encode(&self.mldsa65)
-        )
+    /// Encode in canonical `geomesh-pq` `gsp1:<standard-base64(1984B)>` format.
+    pub fn to_gsp1(&self) -> String {
+        format!("{}{}", PREFIX_GSP1, b64_encode(&self.to_hybrid_bytes()))
     }
 
-    /// Parse from `hybrid-ed25519-mldsa65:<ed_hex>:<pq_hex>`, a 3,968-char raw
-    /// hex string, or a `horon-pq-key-v1` file containing a `public_key=` line.
+    /// Alias returning canonical `gsp1:<base64>` encoding.
+    pub fn to_compact_string(&self) -> String {
+        self.to_gsp1()
+    }
+
+    /// Decode a canonical `gsp1:<base64>` verifying key.
+    pub fn from_gsp1(text: &str) -> HoronResult<Self> {
+        let b64 = text.trim().strip_prefix(PREFIX_GSP1).ok_or_else(|| {
+            HoronError::Config("expected gsp1:<base64> hybrid PQ verifying key".into())
+        })?;
+        let raw = b64_decode(b64).ok_or_else(|| {
+            HoronError::Config("invalid base64 in gsp1 verifying key".into())
+        })?;
+        Self::from_hybrid_bytes(&raw)
+    }
+
+    /// Parse from `gsp1:<base64>`, a 3,968-char hex string,
+    /// `hybrid-ed25519-mldsa65:<ed_hex>:<pq_hex>`, or a `horon-pq-key-v1` file
+    /// containing a `public_key=` line.
     pub fn from_compact_string(text: &str) -> HoronResult<Self> {
         let trimmed = text.trim();
         let spec = trimmed
@@ -451,11 +631,14 @@ impl PqVerifyingKey {
             .map(str::trim)
             .unwrap_or(trimmed);
 
+        if spec.starts_with(PREFIX_GSP1) {
+            return Self::from_gsp1(spec);
+        }
+
         if let Some(rest) = spec.strip_prefix(&format!("{}:", ALG_HYBRID_ED25519_MLDSA65)) {
             let (ed_hex, pq_hex) = rest.split_once(':').ok_or_else(|| {
                 HoronError::Config(
-                    "malformed hybrid PQ public key (expected hybrid-ed25519-mldsa65:<ed>:<pq>)"
-                        .into(),
+                    "malformed hybrid PQ public key (expected gsp1:<b64> or 3968-char hex)".into(),
                 )
             })?;
             let ed = hex_decode_fixed::<ED25519_PK_LEN>(ed_hex).ok_or_else(|| {
@@ -468,26 +651,49 @@ impl PqVerifyingKey {
         }
 
         let raw = hex_decode_vec(spec).ok_or_else(|| {
-            HoronError::Config("invalid hex in hybrid PQ public key".into())
+            HoronError::Config(
+                "invalid hybrid PQ public key (expected gsp1:<base64> or 3968-char hex)".into(),
+            )
         })?;
         Self::from_hybrid_bytes(&raw)
     }
 
     /// Verify BOTH strict RFC 8032 Ed25519 AND FIPS 204 ML-DSA-65 signatures
-    /// over `msg`. Fails closed if either component fails.
+    /// over `msg` using [`HORON_PQC_REPL_CTX`]. Fails closed if either fails.
     pub fn verify_hybrid(&self, msg: &[u8], sig: &HybridPqSignature) -> HoronResult<()> {
+        self.verify_hybrid_with_context(msg, HORON_PQC_REPL_CTX, sig)
+    }
+
+    /// Verify BOTH strict RFC 8032 Ed25519 AND FIPS 204 ML-DSA-65 signatures
+    /// over `msg` with explicit context `ctx`. Fails closed if either fails.
+    pub fn verify_hybrid_with_context(
+        &self,
+        msg: &[u8],
+        ctx: &[u8],
+        sig: &HybridPqSignature,
+    ) -> HoronResult<()> {
         let ed_vk = EdVerifyingKey::from_bytes(&self.ed25519)
             .map_err(|e| HoronError::Config(format!("invalid Ed25519 verifying key: {}", e)))?;
         let ed_sig = EdSignature::from_bytes(&sig.ed25519);
         ed_vk.verify_strict(msg, &ed_sig).map_err(|_| {
             HoronError::InvalidFormat("hybrid PQ signature failed Ed25519 verification".into())
         })?;
-        self.verify_mldsa65(msg, &sig.mldsa65)
+        self.verify_mldsa65_with_context(msg, ctx, &sig.mldsa65)
     }
 
-    /// Verify a pure FIPS 204 ML-DSA-65 signature over `msg`.
+    /// Verify a pure FIPS 204 ML-DSA-65 signature over `msg` with [`HORON_PQC_REPL_CTX`].
     pub fn verify_mldsa65(&self, msg: &[u8], sig_bytes: &[u8]) -> HoronResult<()> {
-        if verify_mldsa65_raw(&self.mldsa65, msg, sig_bytes) {
+        self.verify_mldsa65_with_context(msg, HORON_PQC_REPL_CTX, sig_bytes)
+    }
+
+    /// Verify a pure FIPS 204 ML-DSA-65 signature over `msg` with explicit `ctx`.
+    pub fn verify_mldsa65_with_context(
+        &self,
+        msg: &[u8],
+        ctx: &[u8],
+        sig_bytes: &[u8],
+    ) -> HoronResult<()> {
+        if verify_mldsa65_raw(&self.mldsa65, msg, ctx, sig_bytes) {
             Ok(())
         } else {
             Err(HoronError::InvalidFormat(
@@ -497,7 +703,7 @@ impl PqVerifyingKey {
     }
 }
 
-/// Hybrid `Ed25519 + ML-DSA-65` signature (64 + 3,309 = 3,373 bytes).
+/// Hybrid `Ed25519 + ML-DSA-65` signature (`64 + 3,309 = 3,373` raw bytes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HybridPqSignature {
     /// Strict RFC 8032 Ed25519 signature bytes.
@@ -507,6 +713,65 @@ pub struct HybridPqSignature {
 }
 
 impl HybridPqSignature {
+    /// Concatenate raw signature bytes (`ed25519[64] || mldsa65[3309]` = 3,373 B).
+    pub fn to_raw_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HYBRID_SIG_LEN);
+        out.extend_from_slice(&self.ed25519);
+        out.extend_from_slice(&self.mldsa65);
+        out
+    }
+
+    /// Parse raw 3,373-byte concatenated signature (`ed25519[64] || mldsa65[3309]`).
+    pub fn from_raw_bytes(bytes: &[u8]) -> HoronResult<Self> {
+        if bytes.len() != HYBRID_SIG_LEN {
+            return Err(HoronError::InvalidFormat(format!(
+                "invalid hybrid PQ signature length: expected {}, got {}",
+                HYBRID_SIG_LEN,
+                bytes.len()
+            )));
+        }
+        let mut ed25519 = [0u8; ED25519_SIG_LEN];
+        ed25519.copy_from_slice(&bytes[..ED25519_SIG_LEN]);
+        Ok(Self {
+            ed25519,
+            mldsa65: bytes[ED25519_SIG_LEN..].to_vec(),
+        })
+    }
+
+    /// Encode in canonical `geomesh-pq` `gsg1:<standard-base64(3373B)>` format.
+    pub fn to_gsg1(&self) -> String {
+        format!("{}{}", PREFIX_GSG1, b64_encode(&self.to_raw_bytes()))
+    }
+
+    /// Parse canonical `gsg1:<base64>`, bare standard Base64 (3,373 B), bare
+    /// 6,746-char hex (3,373 B), or colon-separated `<ed_hex>:<pq_hex>`.
+    pub fn parse_wire(s: &str) -> HoronResult<Self> {
+        let trimmed = s.trim();
+        if let Some(b64) = trimmed.strip_prefix(PREFIX_GSG1) {
+            let raw = b64_decode(b64).ok_or_else(|| {
+                HoronError::InvalidFormat("invalid base64 in gsg1 hybrid PQ signature".into())
+            })?;
+            return Self::from_raw_bytes(&raw);
+        }
+        if trimmed.contains(':') {
+            return Self::from_colon_hex(trimmed);
+        }
+        if trimmed.len() == HYBRID_SIG_LEN * 2 {
+            if let Some(raw) = hex_decode_vec(trimmed) {
+                return Self::from_raw_bytes(&raw);
+            }
+        }
+        if let Some(raw) = b64_decode(trimmed) {
+            if raw.len() == HYBRID_SIG_LEN {
+                return Self::from_raw_bytes(&raw);
+            }
+        }
+        Err(HoronError::InvalidFormat(
+            "malformed hybrid PQ signature (expected gsg1:<base64>, raw base64, or 6746-char hex)"
+                .into(),
+        ))
+    }
+
     /// Encode as `<128-hex-ed25519>:<6618-hex-mldsa65>`.
     pub fn to_colon_hex(&self) -> String {
         format!("{}:{}", hex_encode(&self.ed25519), hex_encode(&self.mldsa65))
@@ -520,10 +785,14 @@ impl HybridPqSignature {
             )
         })?;
         let ed25519 = hex_decode_fixed::<ED25519_SIG_LEN>(ed_hex).ok_or_else(|| {
-            HoronError::InvalidFormat("malformed 64-byte Ed25519 component in hybrid signature".into())
+            HoronError::InvalidFormat(
+                "malformed 64-byte Ed25519 component in hybrid signature".into(),
+            )
         })?;
         let mldsa65 = hex_decode_vec(pq_hex).ok_or_else(|| {
-            HoronError::InvalidFormat("malformed hex ML-DSA-65 component in hybrid signature".into())
+            HoronError::InvalidFormat(
+                "malformed hex ML-DSA-65 component in hybrid signature".into(),
+            )
         })?;
         if mldsa65.len() != MLDSA65_SIG_LEN {
             return Err(HoronError::InvalidFormat(format!(
@@ -551,7 +820,7 @@ fn validate_mldsa65_pubkey(bytes: &[u8]) -> HoronResult<()> {
     Ok(())
 }
 
-fn verify_mldsa65_raw(public_bytes: &[u8], msg: &[u8], sig_bytes: &[u8]) -> bool {
+fn verify_mldsa65_raw(public_bytes: &[u8], msg: &[u8], ctx: &[u8], sig_bytes: &[u8]) -> bool {
     if public_bytes.len() != MLDSA65_PK_LEN || sig_bytes.len() != MLDSA65_SIG_LEN {
         return false;
     }
@@ -567,34 +836,113 @@ fn verify_mldsa65_raw(public_bytes: &[u8], msg: &[u8], sig_bytes: &[u8]) -> bool
     let Some(sig) = MlDsaSig::<MlDsa65>::decode(&enc_sig) else {
         return false;
     };
-    vk.verify_with_context(msg, b"", &sig)
+    vk.verify_with_context(msg, ctx, &sig)
 }
 
 // ---------------------------------------------------------------------------
-// Post-Quantum ReplicaVerifiers for HTTP/S3 HoronPuller
+// Canonical Geodineum PQC Replication API (`geomesh-pq` / `horon-memory` parity)
 // ---------------------------------------------------------------------------
 
-fn pq_full_message(bytes: &[u8]) -> Vec<u8> {
-    let digest = sha3_256_bytes(bytes);
-    let mut msg = Vec::with_capacity(b"horon-full-pq-v1:".len() + 32);
-    msg.extend_from_slice(b"horon-full-pq-v1:");
+/// Domain-separated message signed for full `.htt` snapshot responses:
+/// `b"horon-full-hybrid-pqc-v1:" || SHA256(bytes)`.
+fn hybrid_pqc_full_message(bytes: &[u8]) -> Vec<u8> {
+    let digest = crate::pull::sha256_bytes_pub(bytes);
+    let mut msg = Vec::with_capacity(b"horon-full-hybrid-pqc-v1:".len() + 32);
+    msg.extend_from_slice(b"horon-full-hybrid-pqc-v1:");
     msg.extend_from_slice(&digest);
     msg
 }
 
-fn pq_tail_message(offset: u64, tail_bytes: &[u8]) -> Vec<u8> {
-    let digest = sha3_256_bytes(tail_bytes);
-    let mut msg = Vec::with_capacity(b"horon-tail-pq-v1:".len() + 8 + 32);
-    msg.extend_from_slice(b"horon-tail-pq-v1:");
+/// Domain-separated message signed for incremental `206` WAL tails:
+/// `b"horon-tail-hybrid-pqc-v1:" || offset.to_le_bytes() || SHA256(tail_bytes)`.
+fn hybrid_pqc_tail_message(offset: u64, tail_bytes: &[u8]) -> Vec<u8> {
+    let digest = crate::pull::sha256_bytes_pub(tail_bytes);
+    let mut msg = Vec::with_capacity(b"horon-tail-hybrid-pqc-v1:".len() + 8 + 32);
+    msg.extend_from_slice(b"horon-tail-hybrid-pqc-v1:");
     msg.extend_from_slice(&offset.to_le_bytes());
     msg.extend_from_slice(&digest);
     msg
 }
 
-/// Hybrid `Ed25519 + ML-DSA-65` [`ReplicaVerifier`] over SHA3-256 content
-/// digests.
+/// Deterministically derive the 1,984-byte raw hybrid public key
+/// (`32B Ed25519 || 1952B ML-DSA-65`) from a 64-byte hybrid signing seed.
+pub fn hybrid_pqc_public_key_from_seed(seed_64: &[u8; HYBRID_SEED_LEN]) -> Vec<u8> {
+    PqSigningKeypair::from_hybrid_seed(*seed_64)
+        .verifying_key()
+        .to_hybrid_bytes()
+}
+
+/// Parse a hybrid `Ed25519 + ML-DSA-65` verifying key from `gsp1:<base64>`,
+/// 3,968-char hex, or a `horon-pq-key-v1` keyfile, validating both components
+/// and returning the canonical 1,984-byte raw key (`32B Ed25519 || 1952B ML-DSA-65`).
+pub fn parse_hybrid_pqc_pubkey(input: &str) -> HoronResult<Vec<u8>> {
+    Ok(PqVerifyingKey::from_compact_string(input)?.to_hybrid_bytes())
+}
+
+/// Sign a full `.htt` snapshot payload with a 64-byte hybrid seed
+/// (`ed25519[32] || mldsa65[32]`), returning the canonical `X-Horon-Signature`
+/// header value `hybrid-pqc=gsg1:<standard-base64(3373B)>`.
+pub fn sign_full_hybrid_pqc(seed_64: &[u8; HYBRID_SEED_LEN], bytes: &[u8]) -> HoronResult<String> {
+    let kp = PqSigningKeypair::from_hybrid_seed(*seed_64);
+    sign_full_hybrid_pq(&kp, bytes)
+}
+
+/// Sign an incremental `206` WAL tail starting at `offset` with a 64-byte
+/// hybrid seed, returning `hybrid-pqc=gsg1:<standard-base64(3373B)>`.
+pub fn sign_tail_hybrid_pqc(
+    seed_64: &[u8; HYBRID_SEED_LEN],
+    offset: u64,
+    tail_bytes: &[u8],
+) -> HoronResult<String> {
+    let kp = PqSigningKeypair::from_hybrid_seed(*seed_64);
+    sign_tail_hybrid_pq(&kp, offset, tail_bytes)
+}
+
+/// Sign a full `.htt` payload with a [`PqSigningKeypair`], returning
+/// `hybrid-pqc=gsg1:<base64>`.
+pub fn sign_full_hybrid_pq(keypair: &PqSigningKeypair, bytes: &[u8]) -> HoronResult<String> {
+    let sig = keypair.sign_hybrid(&hybrid_pqc_full_message(bytes))?;
+    Ok(format!("{}={}", ALG_HYBRID_PQC, sig.to_gsg1()))
+}
+
+/// Sign an incremental `206` WAL tail with a [`PqSigningKeypair`], returning
+/// `hybrid-pqc=gsg1:<base64>`.
+pub fn sign_tail_hybrid_pq(
+    keypair: &PqSigningKeypair,
+    offset: u64,
+    tail_bytes: &[u8],
+) -> HoronResult<String> {
+    let sig = keypair.sign_hybrid(&hybrid_pqc_tail_message(offset, tail_bytes))?;
+    Ok(format!("{}={}", ALG_HYBRID_PQC, sig.to_gsg1()))
+}
+
+/// Extract the `hybrid-pqc=<sig>` value from a single or comma-separated
+/// multi-value `X-Horon-Signature` header (e.g.
+/// `ed25519=<128-hex>, hybrid-pqc=gsg1:<b64>`).
 ///
-/// Expects `X-Horon-Signature: hybrid-ed25519-mldsa65=<128-hex>:<6618-hex>`.
+/// Legacy `ed25519=`-only headers are explicitly rejected (zero silent downgrade).
+pub fn parse_hybrid_pqc_sig_header(header_val: &str, context: &str) -> HoronResult<HybridPqSignature> {
+    for part in header_val.split(',') {
+        let token = part.trim();
+        if let Some(raw) = token.strip_prefix(&format!("{}=", ALG_HYBRID_PQC)) {
+            return HybridPqSignature::parse_wire(raw);
+        }
+        if let Some(raw) = token.strip_prefix(&format!("{}=", ALG_HYBRID_ED25519_MLDSA65)) {
+            return HybridPqSignature::parse_wire(raw);
+        }
+    }
+    Err(HoronError::InvalidFormat(format!(
+        "missing hybrid-pqc= signature in X-Horon-Signature header for {} (refusing downgrade to legacy-only signature)",
+        context
+    )))
+}
+
+/// Hybrid `Ed25519 + NIST FIPS 204 ML-DSA-65` [`ReplicaVerifier`].
+///
+/// Expects `X-Horon-Signature` to carry `hybrid-pqc=gsg1:<base64>` (or
+/// `hybrid-pqc=<base64|6746-hex>`), optionally alongside a comma-separated
+/// transitional `ed25519=<128-hex>` signature for legacy pullers.
+/// Refuses legacy `ed25519=`-only headers (strict anti-downgrade).
 #[derive(Clone, Debug)]
 pub struct HybridPqVerifier {
     verifying_key: PqVerifyingKey,
@@ -606,7 +954,12 @@ impl HybridPqVerifier {
         Self { verifying_key }
     }
 
-    /// Construct a verifier from a compact public key string or raw hex.
+    /// Construct a verifier from raw 1,984-byte hybrid verifying key bytes.
+    pub fn from_public_key_bytes(bytes: &[u8]) -> HoronResult<Self> {
+        Ok(Self::new(PqVerifyingKey::from_hybrid_bytes(bytes)?))
+    }
+
+    /// Construct a verifier from `gsp1:<base64>`, 3,968-char hex, or a keyfile.
     pub fn from_compact_string(spec: &str) -> HoronResult<Self> {
         Ok(Self::new(PqVerifyingKey::from_compact_string(spec)?))
     }
@@ -629,16 +982,8 @@ impl ReplicaVerifier for HybridPqVerifier {
                 "missing X-Horon-Signature header on full replica response".into(),
             )
         })?;
-        let raw = hdr
-            .trim()
-            .strip_prefix(&format!("{}=", ALG_HYBRID_ED25519_MLDSA65))
-            .ok_or_else(|| {
-                HoronError::InvalidFormat(
-                    "expected X-Horon-Signature: hybrid-ed25519-mldsa65=<ed>:<pq>".into(),
-                )
-            })?;
-        let sig = HybridPqSignature::from_colon_hex(raw)?;
-        let msg = pq_full_message(bytes);
+        let sig = parse_hybrid_pqc_sig_header(hdr, "full replica")?;
+        let msg = hybrid_pqc_full_message(bytes);
         self.verifying_key.verify_hybrid(&msg, &sig)
     }
 
@@ -654,41 +999,15 @@ impl ReplicaVerifier for HybridPqVerifier {
                 "missing X-Horon-Signature header on incremental WAL tail response".into(),
             )
         })?;
-        let raw = hdr
-            .trim()
-            .strip_prefix(&format!("{}=", ALG_HYBRID_ED25519_MLDSA65))
-            .ok_or_else(|| {
-                HoronError::InvalidFormat(
-                    "expected X-Horon-Signature: hybrid-ed25519-mldsa65=<ed>:<pq>".into(),
-                )
-            })?;
-        let sig = HybridPqSignature::from_colon_hex(raw)?;
-        let msg = pq_tail_message(offset, tail_bytes);
+        let sig = parse_hybrid_pqc_sig_header(hdr, "incremental WAL tail")?;
+        let msg = hybrid_pqc_tail_message(offset, tail_bytes);
         self.verifying_key.verify_hybrid(&msg, &sig)
     }
 }
 
-/// Sign a full `.htt` payload with hybrid `Ed25519 + ML-DSA-65`, returning the
-/// `X-Horon-Signature` header value.
-pub fn sign_full_hybrid_pq(keypair: &PqSigningKeypair, bytes: &[u8]) -> HoronResult<String> {
-    let sig = keypair.sign_hybrid(&pq_full_message(bytes))?;
-    Ok(format!("{}={}", ALG_HYBRID_ED25519_MLDSA65, sig.to_colon_hex()))
-}
-
-/// Sign an incremental `206` WAL tail with hybrid `Ed25519 + ML-DSA-65`,
-/// returning the `X-Horon-Signature` header value.
-pub fn sign_tail_hybrid_pq(
-    keypair: &PqSigningKeypair,
-    offset: u64,
-    tail_bytes: &[u8],
-) -> HoronResult<String> {
-    let sig = keypair.sign_hybrid(&pq_tail_message(offset, tail_bytes))?;
-    Ok(format!("{}={}", ALG_HYBRID_ED25519_MLDSA65, sig.to_colon_hex()))
-}
-
-/// Pure NIST FIPS 204 `ML-DSA-65` [`ReplicaVerifier`] over SHA3-256 digests.
+/// Pure NIST FIPS 204 `ML-DSA-65` [`ReplicaVerifier`].
 ///
-/// Expects `X-Horon-Signature: ml-dsa-65=<6618-hex>`.
+/// Expects `X-Horon-Signature: ml-dsa-65=<6618-hex>` (or comma-separated).
 #[derive(Clone, Debug)]
 pub struct MlDsa65Verifier {
     public_key: Vec<u8>,
@@ -703,9 +1022,8 @@ impl MlDsa65Verifier {
 
     /// Construct a verifier from a 3,904-character hex-encoded ML-DSA-65 key.
     pub fn from_hex(hex_key: &str) -> HoronResult<Self> {
-        let raw = hex_decode_vec(hex_key.trim()).ok_or_else(|| {
-            HoronError::Config("invalid hex in ML-DSA-65 public key".into())
-        })?;
+        let raw = hex_decode_vec(hex_key.trim())
+            .ok_or_else(|| HoronError::Config("invalid hex in ML-DSA-65 public key".into()))?;
         Self::from_public_key_bytes(raw)
     }
 
@@ -728,16 +1046,16 @@ impl ReplicaVerifier for MlDsa65Verifier {
             )
         })?;
         let hex = hdr
-            .trim()
-            .strip_prefix(&format!("{}=", ALG_MLDSA65))
+            .split(',')
+            .map(str::trim)
+            .find_map(|tok| tok.strip_prefix(&format!("{}=", ALG_MLDSA65)))
             .ok_or_else(|| {
                 HoronError::InvalidFormat("expected X-Horon-Signature: ml-dsa-65=<hex>".into())
             })?;
-        let sig = hex_decode_vec(hex).ok_or_else(|| {
-            HoronError::InvalidFormat("malformed hex ML-DSA-65 signature".into())
-        })?;
-        let msg = pq_full_message(bytes);
-        if verify_mldsa65_raw(&self.public_key, &msg, &sig) {
+        let sig = hex_decode_vec(hex)
+            .ok_or_else(|| HoronError::InvalidFormat("malformed hex ML-DSA-65 signature".into()))?;
+        let msg = hybrid_pqc_full_message(bytes);
+        if verify_mldsa65_raw(&self.public_key, &msg, HORON_PQC_REPL_CTX, &sig) {
             Ok(())
         } else {
             Err(HoronError::InvalidFormat(
@@ -759,16 +1077,16 @@ impl ReplicaVerifier for MlDsa65Verifier {
             )
         })?;
         let hex = hdr
-            .trim()
-            .strip_prefix(&format!("{}=", ALG_MLDSA65))
+            .split(',')
+            .map(str::trim)
+            .find_map(|tok| tok.strip_prefix(&format!("{}=", ALG_MLDSA65)))
             .ok_or_else(|| {
                 HoronError::InvalidFormat("expected X-Horon-Signature: ml-dsa-65=<hex>".into())
             })?;
-        let sig = hex_decode_vec(hex).ok_or_else(|| {
-            HoronError::InvalidFormat("malformed hex ML-DSA-65 signature".into())
-        })?;
-        let msg = pq_tail_message(offset, tail_bytes);
-        if verify_mldsa65_raw(&self.public_key, &msg, &sig) {
+        let sig = hex_decode_vec(hex)
+            .ok_or_else(|| HoronError::InvalidFormat("malformed hex ML-DSA-65 signature".into()))?;
+        let msg = hybrid_pqc_tail_message(offset, tail_bytes);
+        if verify_mldsa65_raw(&self.public_key, &msg, HORON_PQC_REPL_CTX, &sig) {
             Ok(())
         } else {
             Err(HoronError::InvalidFormat(
@@ -780,7 +1098,7 @@ impl ReplicaVerifier for MlDsa65Verifier {
 
 /// Sign a full `.htt` payload with pure ML-DSA-65 (`ml-dsa-65=<6618-hex>`).
 pub fn sign_full_mldsa65(keypair: &PqSigningKeypair, bytes: &[u8]) -> HoronResult<String> {
-    let sig = keypair.sign_mldsa65(&pq_full_message(bytes))?;
+    let sig = keypair.sign_mldsa65(&hybrid_pqc_full_message(bytes))?;
     Ok(format!("{}={}", ALG_MLDSA65, hex_encode(&sig)))
 }
 
@@ -790,7 +1108,7 @@ pub fn sign_tail_mldsa65(
     offset: u64,
     tail_bytes: &[u8],
 ) -> HoronResult<String> {
-    let sig = keypair.sign_mldsa65(&pq_tail_message(offset, tail_bytes))?;
+    let sig = keypair.sign_mldsa65(&hybrid_pqc_tail_message(offset, tail_bytes))?;
     Ok(format!("{}={}", ALG_MLDSA65, hex_encode(&sig)))
 }
 
@@ -822,8 +1140,9 @@ impl ReplicaVerifier for HmacSha3_256Verifier {
             )
         })?;
         let hex = hdr
-            .trim()
-            .strip_prefix(&format!("{}=", ALG_HMAC_SHA3_256))
+            .split(',')
+            .map(str::trim)
+            .find_map(|tok| tok.strip_prefix(&format!("{}=", ALG_HMAC_SHA3_256)))
             .ok_or_else(|| {
                 HoronError::InvalidFormat(
                     "expected X-Horon-Signature: hmac-sha3-256=<64-hex>".into(),
@@ -855,8 +1174,9 @@ impl ReplicaVerifier for HmacSha3_256Verifier {
             )
         })?;
         let hex = hdr
-            .trim()
-            .strip_prefix(&format!("{}=", ALG_HMAC_SHA3_256))
+            .split(',')
+            .map(str::trim)
+            .find_map(|tok| tok.strip_prefix(&format!("{}=", ALG_HMAC_SHA3_256)))
             .ok_or_else(|| {
                 HoronError::InvalidFormat(
                     "expected X-Horon-Signature: hmac-sha3-256=<64-hex>".into(),
@@ -908,14 +1228,14 @@ impl PqCheckpointScheme {
     /// Wire identifier string embedded inside the signed checkpoint body.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::HybridEd25519MlDsa65 => ALG_HYBRID_ED25519_MLDSA65,
+            Self::HybridEd25519MlDsa65 => ALG_HYBRID_PQC,
             Self::MlDsa65 => ALG_MLDSA65,
         }
     }
 
     fn parse(s: &str) -> HoronResult<Self> {
         match s.trim() {
-            ALG_HYBRID_ED25519_MLDSA65 => Ok(Self::HybridEd25519MlDsa65),
+            ALG_HYBRID_PQC | ALG_HYBRID_ED25519_MLDSA65 => Ok(Self::HybridEd25519MlDsa65),
             ALG_MLDSA65 => Ok(Self::MlDsa65),
             other => Err(HoronError::InvalidFormat(format!(
                 "unsupported PQ checkpoint scheme '{}'",
@@ -928,7 +1248,7 @@ impl PqCheckpointScheme {
 /// Post-quantum C2SP-style signed checkpoint (`horon-checkpoint-v2`) binding a
 /// `.htt` file's origin, logical `(epoch, next_seq)` watermark, format version,
 /// live node count, byte length, SHA-256, and SHA3-256 digests under hybrid
-/// `Ed25519 + ML-DSA-65` or pure `ML-DSA-65`.
+/// `Ed25519 + ML-DSA-65` (`gsg1:<b64>`) or pure `ML-DSA-65`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PqSignedCheckpoint {
     /// Logical origin identifier (e.g. `"prod.example/users.htt"`).
@@ -943,9 +1263,9 @@ pub struct PqSignedCheckpoint {
     pub format_version: u8,
     /// Live node count (snapshot + WAL replay) attested by this checkpoint.
     pub node_count: u32,
-    /// Legacy SHA-256 digest of the `.htt` bytes (retained for cross-tool checks).
+    /// SHA-256 digest of the `.htt` bytes.
     pub sha256: [u8; 32],
-    /// Primary FIPS 202 SHA3-256 digest of the `.htt` bytes.
+    /// FIPS 202 SHA3-256 digest of the `.htt` bytes.
     pub sha3_256: [u8; 32],
     /// 16-char SHA3-256 fingerprint of the signing [`PqVerifyingKey`].
     pub key_id: String,
@@ -959,9 +1279,6 @@ pub struct PqSignedCheckpoint {
 
 impl PqSignedCheckpoint {
     /// Canonical line-delimited text signed by the PQ scheme.
-    ///
-    /// Notice `scheme=` and `key_id=` are inside the signed transcript so an
-    /// attacker cannot downgrade `hybrid-ed25519-mldsa65` to a weaker scheme.
     pub fn canonical_body(&self) -> String {
         format!(
             "horon-checkpoint-v2\norigin={}\nscheme={}\nkey_id={}\nepoch={}\nnext_seq={}\nformat_version={}\nnode_count={}\nbytes={}\nsha256={}\nsha3_256={}\n",
@@ -1038,16 +1355,16 @@ impl PqSignedCheckpoint {
         Ok(cp)
     }
 
-    /// Serialize to a C2SP-style signed note text block (`horon-checkpoint-v2`).
+    /// Serialize to a C2SP-style signed note text block (`horon-checkpoint-v2`),
+    /// emitting canonical `hybrid-pqc=gsg1:<base64>` for hybrid checkpoints.
     pub fn to_note(&self) -> String {
         let sig_payload = match (self.scheme, self.ed25519_sig) {
             (PqCheckpointScheme::HybridEd25519MlDsa65, Some(ed)) => {
-                format!(
-                    "{}={}:{}",
-                    ALG_HYBRID_ED25519_MLDSA65,
-                    hex_encode(&ed),
-                    hex_encode(&self.mldsa65_sig)
-                )
+                let sig = HybridPqSignature {
+                    ed25519: ed,
+                    mldsa65: self.mldsa65_sig.clone(),
+                };
+                format!("{}={}", ALG_HYBRID_PQC, sig.to_gsg1())
             }
             _ => format!("{}={}", ALG_MLDSA65, hex_encode(&self.mldsa65_sig)),
         };
@@ -1149,15 +1466,7 @@ impl PqSignedCheckpoint {
 
         let (ed25519_sig, mldsa65_sig) = match scheme {
             PqCheckpointScheme::HybridEd25519MlDsa65 => {
-                let raw = sig_spec
-                    .strip_prefix(&format!("{}=", ALG_HYBRID_ED25519_MLDSA65))
-                    .ok_or_else(|| {
-                        HoronError::InvalidFormat(
-                            "PQ checkpoint signature line does not match hybrid-ed25519-mldsa65 scheme"
-                                .into(),
-                        )
-                    })?;
-                let parsed = HybridPqSignature::from_colon_hex(raw)?;
+                let parsed = parse_hybrid_pqc_sig_header(sig_spec, "PQ checkpoint")?;
                 (Some(parsed.ed25519), parsed.mldsa65)
             }
             PqCheckpointScheme::MlDsa65 => {
@@ -1509,12 +1818,7 @@ pub fn verify_htt_pq_checkpoint<P: AsRef<Path>>(
 
 /// Losslessly and atomically upgrade a `.htt` file (and/or its legacy
 /// `horon-checkpoint-v1` Ed25519 checkpoint) to a post-quantum
-/// `horon-checkpoint-v2` (`hybrid-ed25519-mldsa65` + `SHA3-256`) file.
-///
-/// Idempotent: if the file is already healthy, at format `>= v2` (or
-/// `upgrade_v1_format == false`), and carries a valid `horon-checkpoint-v2`
-/// matching the exact bytes, `epoch`, `next_seq`, and `SHA3-256`, returns
-/// [`PqUpgradeAction::AlreadyPostQuantum`] with zero disk writes.
+/// `horon-checkpoint-v2` (`hybrid-pqc=gsg1:...` + `SHA3-256`) file.
 pub fn pq_upgrade_file<P: AsRef<Path>>(
     path: P,
     policy: &PqUpgradePolicy,
@@ -1540,7 +1844,6 @@ pub fn pq_upgrade_file<P: AsRef<Path>>(
         let existing_text = fs::read_to_string(&cp_path)?;
         match CheckpointEnvelope::parse(&existing_text)? {
             CheckpointEnvelope::PostQuantumV2(cp) => {
-                // Fast idempotent path: if already valid & exact match and no v1 format upgrade needed, return immediately!
                 if !needs_v1_format_upgrade
                     && cp
                         .verify(
@@ -1568,14 +1871,12 @@ pub fn pq_upgrade_file<P: AsRef<Path>>(
                         key_id,
                     });
                 }
-                // Existing v2 checkpoint exists but does not match current file/key -> fail closed rather than silently overwriting!
                 return Err(HoronError::InvalidFormat(
                     "existing horon-checkpoint-v2 does not verify against current .htt file or key"
                         .into(),
                 ));
             }
             CheckpointEnvelope::LegacyV1(legacy_cp) => {
-                // Always verify structural/digest match even if no legacy pubkey supplied.
                 if let Some(legacy_pk) = policy.legacy_ed25519_pubkey {
                     legacy_cp.verify(
                         &policy.origin,
@@ -1586,7 +1887,6 @@ pub fn pq_upgrade_file<P: AsRef<Path>>(
                     )?;
                     saw_verified_legacy = true;
                 } else {
-                    // Still verify origin, position, length, and SHA-256 against the legacy checkpoint!
                     if legacy_cp.origin != policy.origin
                         || legacy_cp.epoch != initial_state.epoch
                         || legacy_cp.next_seq != initial_state.next_seq
@@ -1598,7 +1898,6 @@ pub fn pq_upgrade_file<P: AsRef<Path>>(
                                 .into(),
                         ));
                     }
-                    // Also try verifying with our own hybrid keypair's Ed25519 half if caller upgraded their key in-place.
                     if legacy_cp
                         .verify(
                             &policy.origin,
@@ -1624,8 +1923,7 @@ pub fn pq_upgrade_file<P: AsRef<Path>>(
         ));
     }
 
-    // 3. Optional lossless atomic v1 -> v2 `.htt` format upgrade (preserves
-    //    exact live data, metadata, semantic vectors, epoch, and next_seq).
+    // 3. Optional lossless atomic v1 -> v2 `.htt` format upgrade.
     let (final_state, final_bytes) = if needs_v1_format_upgrade {
         upgrade_v1_to_v2_atomic(path)?;
         let st = inspect_htt_state(path)?;
@@ -1665,9 +1963,8 @@ pub fn pq_upgrade_file<P: AsRef<Path>>(
     };
 
     // 5. Sign & atomically install `horon-checkpoint-v2`, then self-verify from disk.
-    let node_count_u32 = u32::try_from(final_state.live_node_count).map_err(|_| {
-        HoronError::InvalidFormat("live node count exceeds u32::MAX".into())
-    })?;
+    let node_count_u32 = u32::try_from(final_state.live_node_count)
+        .map_err(|_| HoronError::InvalidFormat("live node count exceeds u32::MAX".into()))?;
     let cp = PqSignedCheckpoint::sign_hybrid(
         &policy.origin,
         final_state.epoch,
@@ -1679,7 +1976,6 @@ pub fn pq_upgrade_file<P: AsRef<Path>>(
     )?;
     atomic_write_text(&cp_path, &cp.to_note())?;
 
-    // Post-write self-verification from disk.
     let disk_note = fs::read_to_string(&cp_path)?;
     let parsed_back = PqSignedCheckpoint::from_note(&disk_note)?;
     parsed_back.verify(
@@ -1863,9 +2159,6 @@ fn parse_healthy_htt_full(path: &Path) -> HoronResult<ParsedHealthyHtt> {
     })
 }
 
-/// Atomically convert a healthy legacy `v1` `.htt` file into `v2` (adding
-/// snapshot CRC32) while preserving 100% identical live entries, metadata,
-/// semantic coordinates, `epoch`, and `next_seq`.
 fn upgrade_v1_to_v2_atomic(path: &Path) -> HoronResult<()> {
     let parsed = parse_healthy_htt_full(path)?;
     let layout = SemLayout::from_header(&parsed.header);
@@ -1877,7 +2170,6 @@ fn upgrade_v1_to_v2_atomic(path: &Path) -> HoronResult<()> {
     })?;
 
     let mut entries: Vec<NodeEntry> = parsed.live_nodes.values().cloned().collect();
-    // Deterministic parent-before-child ordering (matches Horon::compact).
     entries.sort_by(|a, b| {
         let da = a.key.matches('/').count();
         let db = b.key.matches('/').count();
@@ -1905,9 +2197,6 @@ fn upgrade_v1_to_v2_atomic(path: &Path) -> HoronResult<()> {
             &layout,
         )?;
         if parsed.highest_epoch > 0 {
-            // Preserve BOTH exact `highest_epoch` AND exact `next_seq`:
-            // writing 1 OP_EPOCH restamp at `seq = next_seq - 1` yields
-            // `wal.next_seq = (next_seq - 1) + 1 == next_seq` on reopen!
             let restamp_seq = parsed.next_seq.saturating_sub(1);
             wal::write_wal_header(&mut tmp, 1, restamp_seq)?;
             let ep = WalEntry {
@@ -1941,7 +2230,6 @@ fn upgrade_v1_to_v2_atomic(path: &Path) -> HoronResult<()> {
     }
     drop(tmp);
 
-    // Verify the upgraded file BEFORE replacing the original.
     let check = fsck_file(&tmp_path)?;
     if check.status != FsckStatus::Healthy {
         let _ = fs::remove_file(&tmp_path);
@@ -1966,15 +2254,16 @@ fn upgrade_v1_to_v2_atomic(path: &Path) -> HoronResult<()> {
     Ok(())
 }
 
-fn nodes_equivalent(
-    a: &BTreeMap<String, NodeEntry>,
-    b: &BTreeMap<String, NodeEntry>,
-) -> bool {
+fn nodes_equivalent(a: &BTreeMap<String, NodeEntry>, b: &BTreeMap<String, NodeEntry>) -> bool {
     if a.len() != b.len() {
         return false;
     }
     for ((ka, na), (kb, nb)) in a.iter().zip(b.iter()) {
-        if ka != kb || na.key != nb.key || na.data != nb.data || na.semantic_coords != nb.semantic_coords {
+        if ka != kb
+            || na.key != nb.key
+            || na.data != nb.data
+            || na.semantic_coords != nb.semantic_coords
+        {
             return false;
         }
         let mut ma = na.metadata.clone();
@@ -2025,22 +2314,48 @@ fn fsync_parent_dir(path: &Path) -> HoronResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pull::{sign_full_ed25519, Ed25519Verifier};
     use crate::{Horon, HoronConfig};
     use tempfile::tempdir;
 
     #[test]
-    fn hybrid_pq_sign_verify_and_tamper_rejection() {
+    fn rfc4648_base64_vectors() {
+        for (plain, enc) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(b64_encode(plain), enc);
+            assert_eq!(b64_decode(enc).unwrap(), plain);
+        }
+    }
+
+    #[test]
+    fn gss1_gsp1_gsg1_roundtrip_and_tamper_rejection() {
         let kp = PqSigningKeypair::generate().unwrap();
+        let gss = kp.to_gss1();
+        assert!(gss.starts_with("gss1:"));
+        let kp2 = PqSigningKeypair::from_gss1(&gss).unwrap();
+        assert_eq!(kp.to_hybrid_seed(), kp2.to_hybrid_seed());
+
         let vk = kp.verifying_key();
-        let compact = vk.to_compact_string();
-        let vk2 = PqVerifyingKey::from_compact_string(&compact).unwrap();
-        assert_eq!(vk, vk2);
-        assert_eq!(vk.to_hybrid_bytes().len(), HYBRID_PK_LEN);
+        let gsp = vk.to_gsp1();
+        assert!(gsp.starts_with("gsp1:"));
+        let raw_pk = parse_hybrid_pqc_pubkey(&gsp).unwrap();
+        assert_eq!(raw_pk.len(), HYBRID_PQ_PK_LEN);
+        assert_eq!(raw_pk, hybrid_pqc_public_key_from_seed(&kp.to_hybrid_seed()));
+        // Also accepts 3968-char hex
+        assert_eq!(parse_hybrid_pqc_pubkey(&hex_encode(&raw_pk)).unwrap(), raw_pk);
 
         let msg = b"geodineum-horon-pq-test";
         let sig = kp.sign_hybrid(msg).unwrap();
-        assert_eq!(sig.ed25519.len(), ED25519_SIG_LEN);
-        assert_eq!(sig.mldsa65.len(), MLDSA65_SIG_LEN);
+        let gsg = sig.to_gsg1();
+        assert!(gsg.starts_with("gsg1:"));
+        assert_eq!(HybridPqSignature::parse_wire(&gsg).unwrap(), sig);
         vk.verify_hybrid(msg, &sig).unwrap();
 
         // Flip 1 bit in Ed25519 -> must fail
@@ -2058,21 +2373,52 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_and_mldsa65_and_hmac_sha3_replica_verifiers() {
+    fn hybrid_dual_header_transition_and_anti_downgrade() {
+        let seed = [42u8; 64];
+        let ed_seed: [u8; 32] = seed[..32].try_into().unwrap();
+        let pk_raw = hybrid_pqc_public_key_from_seed(&seed);
+        let ed_pk: [u8; 32] = pk_raw[..32].try_into().unwrap();
+        let payload = b"synthetic-htt-payload-bytes";
+        let tail = b"wal-tail-bytes";
+
+        let hv = HybridPqVerifier::from_public_key_bytes(&pk_raw).unwrap();
+        let ev = Ed25519Verifier::from_public_key_bytes(ed_pk).unwrap();
+
+        let pq_full = sign_full_hybrid_pqc(&seed, payload).unwrap();
+        assert!(pq_full.starts_with("hybrid-pqc=gsg1:"));
+        let pq_tail = sign_tail_hybrid_pqc(&seed, 4096, tail).unwrap();
+        let ed_full = sign_full_ed25519(&ed_seed, payload);
+
+        // Dual transition header works for BOTH HybridPq AND legacy Ed25519 pullers!
+        let dual_full = format!("{}, {}", ed_full, pq_full);
+        hv.verify_full(payload, None, Some(&dual_full)).unwrap();
+        ev.verify_full(payload, None, Some(&dual_full)).unwrap();
+
+        // Legacy Ed25519-only header against HybridPq puller -> MUST FAIL CLOSED!
+        assert!(hv.verify_full(payload, None, Some(&ed_full)).is_err());
+
+        // Tail verification & offset tamper check
+        hv.verify_tail(4096, tail, None, Some(&pq_tail)).unwrap();
+        assert!(hv.verify_tail(4097, tail, None, Some(&pq_tail)).is_err());
+
+        // Single-bit flip in ML-DSA-65 component inside gsg1 header -> MUST FAIL CLOSED!
+        let mut raw_sig = HybridPqSignature::parse_wire(
+            pq_full.strip_prefix("hybrid-pqc=").unwrap(),
+        )
+        .unwrap()
+        .to_raw_bytes();
+        raw_sig[ED25519_SIG_LEN + 5] ^= 0x80;
+        let bad_hdr = format!("hybrid-pqc=gsg1:{}", b64_encode(&raw_sig));
+        assert!(hv.verify_full(payload, None, Some(&bad_hdr)).is_err());
+    }
+
+    #[test]
+    fn mldsa65_and_hmac_sha3_replica_verifiers() {
         let kp = PqSigningKeypair::generate().unwrap();
         let vk = kp.verifying_key();
         let payload = b"synthetic-htt-payload-bytes";
         let tail = b"wal-tail-bytes";
 
-        // Hybrid
-        let hv = HybridPqVerifier::new(vk.clone());
-        let full_hdr = sign_full_hybrid_pq(&kp, payload).unwrap();
-        let tail_hdr = sign_tail_hybrid_pq(&kp, 4096, tail).unwrap();
-        hv.verify_full(payload, None, Some(&full_hdr)).unwrap();
-        hv.verify_tail(4096, tail, None, Some(&tail_hdr)).unwrap();
-        assert!(hv.verify_tail(4097, tail, None, Some(&tail_hdr)).is_err());
-
-        // Pure ML-DSA-65
         let mv = MlDsa65Verifier::from_public_key_bytes(vk.mldsa65_bytes().to_vec()).unwrap();
         let m_full = sign_full_mldsa65(&kp, payload).unwrap();
         let m_tail = sign_tail_mldsa65(&kp, 128, tail).unwrap();
@@ -2080,7 +2426,6 @@ mod tests {
         mv.verify_tail(128, tail, None, Some(&m_tail)).unwrap();
         assert!(mv.verify_full(b"wrong", None, Some(&m_full)).is_err());
 
-        // HMAC-SHA3-256
         let secret = b"super-secret-horon-sha3-key-32-bytes!!";
         let sv = HmacSha3_256Verifier::new(secret.to_vec());
         let s_full = sign_full_hmac_sha3_256(secret, payload);
@@ -2107,6 +2452,7 @@ mod tests {
         )
         .unwrap();
         let note = cp.to_note();
+        assert!(note.contains("hybrid-pqc=gsg1:"));
         let env = CheckpointEnvelope::parse(&note).unwrap();
         assert!(env.is_post_quantum());
 
@@ -2116,11 +2462,9 @@ mod tests {
             .verify("aesir.geodineum/mesh.htt", &vk, payload, 7, 42)
             .unwrap();
 
-        // Wrong epoch -> rejected
         assert!(parsed
             .verify("aesir.geodineum/mesh.htt", &vk, payload, 6, 42)
             .is_err());
-        // Tampered payload -> rejected
         assert!(parsed
             .verify("aesir.geodineum/mesh.htt", &vk, b"other", 7, 42)
             .is_err());
@@ -2131,7 +2475,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let htt_path = dir.path().join("mesh.htt");
 
-        // Create a real .htt file with data, metadata, and 3 sealed epochs.
         let legacy_ed_seed = [0x42u8; 32];
         let legacy_ed_pk = EdSigningKey::from_bytes(&legacy_ed_seed)
             .verifying_key()
@@ -2152,7 +2495,6 @@ mod tests {
         };
         assert_eq!(epoch_before, 3);
 
-        // Emit a legacy v1 Ed25519 checkpoint sidecar.
         let bytes_before = fs::read(&htt_path).unwrap();
         let legacy_cp = SignedCheckpoint::sign(
             "aesir/mesh.htt",
@@ -2164,7 +2506,6 @@ mod tests {
         let cp_path = default_checkpoint_path(&htt_path);
         fs::write(&cp_path, legacy_cp.to_note()).unwrap();
 
-        // Upgrade via PQ auto-converter with strict legacy Ed25519 verification!
         let pq_kp = PqSigningKeypair::derive_from_ed25519(legacy_ed_seed, b"horon-test");
         let policy = PqUpgradePolicy::new("aesir/mesh.htt", pq_kp.clone())
             .with_legacy_ed25519_pubkey(legacy_ed_pk)
@@ -2175,15 +2516,11 @@ mod tests {
         assert_eq!(report.epoch, epoch_before);
         assert_eq!(report.next_seq, seq_before);
         assert!(report.legacy_backup_path.as_ref().unwrap().exists());
-
-        // Bytes of the v2 .htt file are 100% identical!
         assert_eq!(fs::read(&htt_path).unwrap(), bytes_before);
 
-        // Second run is strictly idempotent (AlreadyPostQuantum).
         let report2 = pq_upgrade_file(&htt_path, &policy).unwrap();
         assert_eq!(report2.action, PqUpgradeAction::AlreadyPostQuantum);
 
-        // Verify with public PQ key.
         let verified = verify_htt_pq_checkpoint(
             &htt_path,
             "aesir/mesh.htt",
@@ -2194,7 +2531,6 @@ mod tests {
         assert_eq!(verified.epoch, 3);
         assert_eq!(verified.next_seq, seq_before);
 
-        // Data & epoch reopen cleanly.
         let htt = Horon::open(&htt_path).unwrap();
         assert_eq!(htt.current_epoch(), 3);
         assert_eq!(htt.get("/services/a").unwrap(), b"alpha");
@@ -2224,7 +2560,6 @@ mod tests {
         let legacy_cp = SignedCheckpoint::sign("prod/t.htt", ep, sq, &bytes, &legacy_ed_seed);
         fs::write(default_checkpoint_path(&htt_path), legacy_cp.to_note()).unwrap();
 
-        // Attacker modifies the .htt legitimately without holding the legacy key
         {
             let htt = Horon::open(&htt_path).unwrap();
             htt.put("/k", b"attacker-injected").unwrap();
@@ -2242,7 +2577,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let htt_path = dir.path().join("legacy_v1.htt");
 
-        // Synthesize a valid v1 .htt file (version=1, no snapshot CRC32) with 2 nodes + epoch=5.
         let mut hdr = GeoHeader::new(4, 16, 1i128 << 64, false);
         hdr.version = 1;
         hdr.node_count = 1;
@@ -2284,14 +2618,12 @@ mod tests {
         f.sync_all().unwrap();
         drop(f);
 
-        // Confirm starting state is v1, epoch=5, next_seq=12.
         let before = inspect_htt_state(&htt_path).unwrap();
         assert_eq!(before.format_version, 1);
         assert_eq!(before.epoch, 5);
         assert_eq!(before.next_seq, 12);
         assert_eq!(before.live_node_count, 2);
 
-        // Auto-upgrade via Horon::open_with_config!
         let pq_kp = PqSigningKeypair::generate().unwrap();
         let cfg = HoronConfig {
             pq_auto_upgrade: Some(PqUpgradePolicy::new("legacy/v1.htt", pq_kp.clone())),
@@ -2308,7 +2640,6 @@ mod tests {
         );
         htt.close().unwrap();
 
-        // Confirm disk file is now v2 AND verified against horon-checkpoint-v2!
         let after = inspect_htt_state(&htt_path).unwrap();
         assert_eq!(after.format_version, 2);
         assert_eq!(after.epoch, 5);

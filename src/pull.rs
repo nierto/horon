@@ -734,7 +734,7 @@ impl HttpRangeTransport for StdHttpTransport {
             )));
         }
         let etag = header_value(&raw.headers, "etag").map(str::to_string);
-        let signature = header_value(&raw.headers, "x-horon-signature").map(str::to_string);
+        let signature = header_values_joined(&raw.headers, "x-horon-signature");
         let (content_range_start, range_total) = header_value(&raw.headers, "content-range")
             .map(parse_content_range)
             .unwrap_or((None, None));
@@ -872,7 +872,19 @@ impl HoronPuller<StdHttpTransport> {
     }
 
     /// Create a secure-by-default puller authenticating all snapshots and WAL
-    /// tails with a hybrid `Ed25519 + ML-DSA-65` public key over `https://`.
+    /// tails with a 1,984-byte hybrid `Ed25519 + ML-DSA-65` public key
+    /// (`32B Ed25519 || 1952B ML-DSA-65`) over `https://`.
+    pub fn with_hybrid_pq_public_key(
+        url: impl Into<String>,
+        local_path: impl AsRef<Path>,
+        pubkey_1984b: Vec<u8>,
+    ) -> HoronResult<Self> {
+        let verifier = crate::pq::HybridPqVerifier::from_public_key_bytes(&pubkey_1984b)?;
+        Ok(Self::new(url, local_path, verifier))
+    }
+
+    /// Create a secure-by-default puller authenticating all snapshots and WAL
+    /// tails with a validated [`crate::pq::PqVerifyingKey`] over `https://`.
     pub fn with_hybrid_pq_key(
         url: impl Into<String>,
         local_path: impl AsRef<Path>,
@@ -968,8 +980,16 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
 
     /// Authenticate pulled snapshots and WAL tails using a hybrid
     /// `Ed25519 + ML-DSA-65` verifying key.
-    pub fn with_hybrid_pq_public_key(self, public_key: crate::pq::PqVerifyingKey) -> Self {
+    pub fn with_hybrid_pq_verifier(self, public_key: crate::pq::PqVerifyingKey) -> Self {
         self.with_verifier(crate::pq::HybridPqVerifier::new(public_key))
+    }
+
+    /// Authenticate pulled snapshots and WAL tails using a raw 1,984-byte
+    /// hybrid `Ed25519 + ML-DSA-65` public key (`32B Ed25519 || 1952B ML-DSA-65`).
+    pub fn with_hybrid_pq_public_key_bytes(self, pubkey_1984b: &[u8]) -> HoronResult<Self> {
+        Ok(self.with_verifier(crate::pq::HybridPqVerifier::from_public_key_bytes(
+            pubkey_1984b,
+        )?))
     }
 
     /// Authenticate pulled snapshots and WAL tails using a pure FIPS 204
@@ -1692,6 +1712,19 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
+fn header_values_joined(headers: &[(String, String)], name: &str) -> Option<String> {
+    let vals: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if vals.is_empty() {
+        None
+    } else {
+        Some(vals.join(", "))
+    }
+}
+
 fn read_http_body(
     stream: &mut TcpStream,
     mut leftover: Vec<u8>,
@@ -2154,17 +2187,30 @@ fn hex_decode_64(s: &str) -> Option<[u8; 64]> {
 
 fn parse_ed25519_sig_header(header_val: &str, context: &str) -> HoronResult<Signature> {
     let trimmed = header_val.trim();
-    let hex_part = trimmed
-        .strip_prefix("ed25519=")
-        .or_else(|| trimmed.strip_prefix("ED25519="))
-        .unwrap_or(trimmed);
-    let raw = hex_decode_64(hex_part).ok_or_else(|| {
-        HoronError::InvalidFormat(format!(
-            "malformed Ed25519 X-Horon-Signature header for {}",
-            context
-        ))
-    })?;
-    Ok(Signature::from_bytes(&raw))
+    for part in trimmed.split(',') {
+        let tok = part.trim();
+        if let Some(hex_part) = tok
+            .strip_prefix("ed25519=")
+            .or_else(|| tok.strip_prefix("ED25519="))
+        {
+            let raw = hex_decode_64(hex_part.trim()).ok_or_else(|| {
+                HoronError::InvalidFormat(format!(
+                    "malformed Ed25519 X-Horon-Signature header for {}",
+                    context
+                ))
+            })?;
+            return Ok(Signature::from_bytes(&raw));
+        }
+    }
+    if !trimmed.contains(',') {
+        if let Some(raw) = hex_decode_64(trimmed) {
+            return Ok(Signature::from_bytes(&raw));
+        }
+    }
+    Err(HoronError::InvalidFormat(format!(
+        "malformed Ed25519 X-Horon-Signature header for {}",
+        context
+    )))
 }
 
 fn verify_mac_header(header_val: &str, expected: &[u8; 32], context: &str) -> HoronResult<()> {

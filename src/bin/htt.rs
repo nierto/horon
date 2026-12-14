@@ -45,6 +45,7 @@ fn main() {
         Some("pull") => pull(&args[1..]),
         Some("fsck") => cmd_fsck(&args[1..]),
         Some("repair") => cmd_repair(&args[1..]),
+        Some("keygen") => cmd_keygen(&args[1..]),
         Some("pq-keygen") => cmd_pq_keygen(&args[1..]),
         Some("upgrade-pq") => cmd_upgrade_pq(&args[1..]),
         Some("verify-pq") => cmd_verify_pq(&args[1..]),
@@ -68,13 +69,14 @@ fn main() {
                  \x20                [--meaning-addressed] [--quantized]\n\
                  \x20 htt inspect    <file.htt>\n\
                  \x20 htt query      <file.htt> <key> [k]\n\
-                 \x20 htt pull       <url> <local.htt> [--watch <seconds>]\n\
+                 \x20 htt pull       <url> <local.htt> --hybrid-pq-pubkey <gsp1:...|3968-hex> [--watch <seconds>]\n\
                  \x20 htt fsck       <file.htt>\n\
                  \x20 htt repair     <src.htt> <dst.htt>\n\
+                 \x20 htt keygen     --hybrid-pq [--out <keyfile>]\n\
                  \x20 htt pq-keygen  <out.key>\n\
-                 \x20 htt upgrade-pq <file.htt> --pq-key <keyfile|hex> [--origin <name>]\n\
+                 \x20 htt upgrade-pq <file.htt> --pq-key <gss1:...|keyfile|hex> [--origin <name>]\n\
                  \x20                [--legacy-ed25519-pubkey <64-hex>] [--require-legacy-sig]\n\
-                 \x20 htt verify-pq  <file.htt> --pq-pubkey <pubfile|spec> [--origin <name>]\n\n\
+                 \x20 htt verify-pq  <file.htt> --pq-pubkey <gsp1:...|pubfile|hex> [--origin <name>]\n\n\
                  import-csv: --path-cols columns become the folder hierarchy, --dim-cols\n\
                  numeric columns become semantic dimensions (auto-normalized), all other\n\
                  columns become metadata. --label-col / --domain-col / --tag-col derive\n\
@@ -137,8 +139,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--topon-dims", "--watch",
     "--epochs", "--prefix", "--dims", "--concepts", "--top", "--outlier-z", "--bridge-min",
     "--bridge-max-sem",
-    "--ed25519-pubkey", "--hmac-key", "--pq-pubkey", "--mldsa65-pubkey", "--hmac-sha3-key",
-    "--pq-key", "--origin", "--legacy-ed25519-pubkey", "--checkpoint",
+    "--ed25519-pubkey", "--hmac-key", "--hybrid-pq-pubkey", "--pq-pubkey", "--mldsa65-pubkey",
+    "--hmac-sha3-key", "--pq-key", "--origin", "--legacy-ed25519-pubkey", "--checkpoint", "--out",
 ];
 
 fn positional(args: &[String], n: usize) -> Result<&str, String> {
@@ -1903,17 +1905,19 @@ fn pull(args: &[String]) -> Result<(), String> {
                 .map_err(|_| format!("--watch must be a non-negative integer of seconds, got '{}'", v))
         })
         .transpose()?;
-    let pq_pubkey = flag_value(args, "--pq-pubkey");
+    let hybrid_pq_pubkey = flag_value(args, "--hybrid-pq-pubkey")
+        .or_else(|| flag_value(args, "--pq-pubkey"));
     let mldsa65_pubkey = flag_value(args, "--mldsa65-pubkey");
     let hmac_sha3_key = flag_value(args, "--hmac-sha3-key");
     let ed25519_pubkey = flag_value(args, "--ed25519-pubkey");
     let hmac_key = flag_value(args, "--hmac-key");
     let allow_insecure = has_flag(args, "--insecure-unsigned");
 
-    let mut puller = if let Some(spec_or_path) = pq_pubkey {
+    let mut puller = if let Some(spec_or_path) = hybrid_pq_pubkey {
         let raw = load_inline_or_file(spec_or_path)?;
-        let vk = horon::PqVerifyingKey::from_compact_string(&raw).map_err(|e| e.to_string())?;
-        let p = horon::HoronPuller::with_hybrid_pq_key(url, local, vk);
+        let pk_bytes = horon::parse_hybrid_pqc_pubkey(&raw).map_err(|e| e.to_string())?;
+        let p = horon::HoronPuller::with_hybrid_pq_public_key(url, local, pk_bytes)
+            .map_err(|e| e.to_string())?;
         if allow_insecure { p.with_require_https(false) } else { p }
     } else if let Some(hex_or_path) = mldsa65_pubkey {
         let raw = load_inline_or_file(hex_or_path)?;
@@ -1942,9 +1946,9 @@ fn pull(args: &[String]) -> Result<(), String> {
         horon::HoronPuller::insecure_unsigned(url, local)
     } else {
         return Err(
-            "refusing unsigned replication by default: pass --pq-pubkey <spec|file>, \
-             --mldsa65-pubkey <hex|file>, --hmac-sha3-key <secret>, --ed25519-pubkey <64-hex>, \
-             --hmac-key <secret>, or opt out explicitly with --insecure-unsigned"
+            "refusing unsigned replication by default: pass --hybrid-pq-pubkey <gsp1:...|3968-hex>, \
+             --mldsa65-pubkey <hex|file>, --hmac-sha3-key <secret>, --ed25519-pubkey <64-hex> \
+             (deprecated transitional), --hmac-key <secret>, or --insecure-unsigned"
                 .into(),
         );
     };
@@ -1976,11 +1980,24 @@ fn load_inline_or_file(val: &str) -> Result<String, String> {
     }
 }
 
-fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
-    let out_path = positional(args, 0)?;
+fn cmd_keygen(args: &[String]) -> Result<(), String> {
+    if !has_flag(args, "--hybrid-pq") {
+        return Err("usage: htt keygen --hybrid-pq [--out <keyfile>]".into());
+    }
     let kp = horon::PqSigningKeypair::generate().map_err(|e| e.to_string())?;
     let vk = kp.verifying_key();
-    let text = kp.to_keyfile_text();
+    if let Some(out_path) = flag_value(args, "--out") {
+        write_secret_keyfile(out_path, &kp.to_keyfile_text())?;
+        println!("keyfile:     {}", out_path);
+    } else {
+        println!("signing_key: {}", kp.to_gss1());
+    }
+    println!("key_id:      {}", vk.key_id());
+    println!("public_key:  {}", vk.to_gsp1());
+    Ok(())
+}
+
+fn write_secret_keyfile(out_path: &str, text: &str) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -2000,10 +2017,18 @@ fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
         std::fs::write(out_path, text.as_bytes())
             .map_err(|e| format!("failed to write {}: {}", out_path, e))?;
     }
+    Ok(())
+}
+
+fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
+    let out_path = positional(args, 0)?;
+    let kp = horon::PqSigningKeypair::generate().map_err(|e| e.to_string())?;
+    let vk = kp.verifying_key();
+    write_secret_keyfile(out_path, &kp.to_keyfile_text())?;
     println!("generated hybrid Ed25519+ML-DSA-65 keypair:");
     println!("  keyfile:    {}", out_path);
     println!("  key_id:     {}", vk.key_id());
-    println!("  public_key: {}", vk.to_compact_string());
+    println!("  public_key: {}", vk.to_gsp1());
     Ok(())
 }
 
