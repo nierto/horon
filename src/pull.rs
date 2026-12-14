@@ -872,6 +872,37 @@ impl HoronPuller<StdHttpTransport> {
     }
 
     /// Create a secure-by-default puller authenticating all snapshots and WAL
+    /// tails with a hybrid `Ed25519 + ML-DSA-65` public key over `https://`.
+    pub fn with_hybrid_pq_key(
+        url: impl Into<String>,
+        local_path: impl AsRef<Path>,
+        public_key: crate::pq::PqVerifyingKey,
+    ) -> Self {
+        Self::new(url, local_path, crate::pq::HybridPqVerifier::new(public_key))
+    }
+
+    /// Create a secure-by-default puller authenticating all snapshots and WAL
+    /// tails with a pure FIPS 204 `ML-DSA-65` public key over `https://`.
+    pub fn with_mldsa65_key(
+        url: impl Into<String>,
+        local_path: impl AsRef<Path>,
+        public_key: Vec<u8>,
+    ) -> HoronResult<Self> {
+        let verifier = crate::pq::MlDsa65Verifier::from_public_key_bytes(public_key)?;
+        Ok(Self::new(url, local_path, verifier))
+    }
+
+    /// Create a secure-by-default puller authenticating all snapshots and WAL
+    /// tails with an `HMAC-SHA3-256` shared key over `https://`.
+    pub fn with_hmac_sha3_key(
+        url: impl Into<String>,
+        local_path: impl AsRef<Path>,
+        key: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self::new(url, local_path, crate::pq::HmacSha3_256Verifier::new(key))
+    }
+
+    /// Create a secure-by-default puller authenticating all snapshots and WAL
     /// tails with an HMAC-SHA256 shared key over `https://`.
     pub fn with_hmac_key(
         url: impl Into<String>,
@@ -933,6 +964,23 @@ impl<T: HttpRangeTransport> HoronPuller<T> {
     /// Authenticate pulled snapshots and WAL tails using an Ed25519 public key.
     pub fn with_ed25519_public_key(self, public_key: [u8; 32]) -> HoronResult<Self> {
         Ok(self.with_verifier(Ed25519Verifier::from_public_key_bytes(public_key)?))
+    }
+
+    /// Authenticate pulled snapshots and WAL tails using a hybrid
+    /// `Ed25519 + ML-DSA-65` verifying key.
+    pub fn with_hybrid_pq_public_key(self, public_key: crate::pq::PqVerifyingKey) -> Self {
+        self.with_verifier(crate::pq::HybridPqVerifier::new(public_key))
+    }
+
+    /// Authenticate pulled snapshots and WAL tails using a pure FIPS 204
+    /// `ML-DSA-65` verifying key.
+    pub fn with_mldsa65_public_key(self, public_key: Vec<u8>) -> HoronResult<Self> {
+        Ok(self.with_verifier(crate::pq::MlDsa65Verifier::from_public_key_bytes(public_key)?))
+    }
+
+    /// Authenticate pulled snapshots and WAL tails using `HMAC-SHA3-256`.
+    pub fn with_hmac_sha3_256_key(self, key: impl Into<Vec<u8>>) -> Self {
+        self.with_verifier(crate::pq::HmacSha3_256Verifier::new(key))
     }
 
     /// When enabled, refuse to pull from non-`https://` URLs.
@@ -2061,6 +2109,10 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
+}
+
+pub(crate) fn sha256_bytes_pub(data: &[u8]) -> [u8; 32] {
+    sha256_bytes(data)
 }
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {

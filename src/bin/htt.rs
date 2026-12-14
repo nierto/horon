@@ -45,6 +45,9 @@ fn main() {
         Some("pull") => pull(&args[1..]),
         Some("fsck") => cmd_fsck(&args[1..]),
         Some("repair") => cmd_repair(&args[1..]),
+        Some("pq-keygen") => cmd_pq_keygen(&args[1..]),
+        Some("upgrade-pq") => cmd_upgrade_pq(&args[1..]),
+        Some("verify-pq") => cmd_verify_pq(&args[1..]),
         _ => {
             eprintln!(
                 "htt — manage .htt files\n\n\
@@ -67,7 +70,11 @@ fn main() {
                  \x20 htt query      <file.htt> <key> [k]\n\
                  \x20 htt pull       <url> <local.htt> [--watch <seconds>]\n\
                  \x20 htt fsck       <file.htt>\n\
-                 \x20 htt repair     <src.htt> <dst.htt>\n\n\
+                 \x20 htt repair     <src.htt> <dst.htt>\n\
+                 \x20 htt pq-keygen  <out.key>\n\
+                 \x20 htt upgrade-pq <file.htt> --pq-key <keyfile|hex> [--origin <name>]\n\
+                 \x20                [--legacy-ed25519-pubkey <64-hex>] [--require-legacy-sig]\n\
+                 \x20 htt verify-pq  <file.htt> --pq-pubkey <pubfile|spec> [--origin <name>]\n\n\
                  import-csv: --path-cols columns become the folder hierarchy, --dim-cols\n\
                  numeric columns become semantic dimensions (auto-normalized), all other\n\
                  columns become metadata. --label-col / --domain-col / --tag-col derive\n\
@@ -130,6 +137,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--topon-dims", "--watch",
     "--epochs", "--prefix", "--dims", "--concepts", "--top", "--outlier-z", "--bridge-min",
     "--bridge-max-sem",
+    "--ed25519-pubkey", "--hmac-key", "--pq-pubkey", "--mldsa65-pubkey", "--hmac-sha3-key",
+    "--pq-key", "--origin", "--legacy-ed25519-pubkey", "--checkpoint",
 ];
 
 fn positional(args: &[String], n: usize) -> Result<&str, String> {
@@ -1894,11 +1903,27 @@ fn pull(args: &[String]) -> Result<(), String> {
                 .map_err(|_| format!("--watch must be a non-negative integer of seconds, got '{}'", v))
         })
         .transpose()?;
+    let pq_pubkey = flag_value(args, "--pq-pubkey");
+    let mldsa65_pubkey = flag_value(args, "--mldsa65-pubkey");
+    let hmac_sha3_key = flag_value(args, "--hmac-sha3-key");
     let ed25519_pubkey = flag_value(args, "--ed25519-pubkey");
     let hmac_key = flag_value(args, "--hmac-key");
     let allow_insecure = has_flag(args, "--insecure-unsigned");
 
-    let mut puller = if let Some(pk_hex) = ed25519_pubkey {
+    let mut puller = if let Some(spec_or_path) = pq_pubkey {
+        let raw = load_inline_or_file(spec_or_path)?;
+        let vk = horon::PqVerifyingKey::from_compact_string(&raw).map_err(|e| e.to_string())?;
+        let p = horon::HoronPuller::with_hybrid_pq_key(url, local, vk);
+        if allow_insecure { p.with_require_https(false) } else { p }
+    } else if let Some(hex_or_path) = mldsa65_pubkey {
+        let raw = load_inline_or_file(hex_or_path)?;
+        let verifier = horon::MlDsa65Verifier::from_hex(&raw).map_err(|e| e.to_string())?;
+        let p = horon::HoronPuller::new(url, local, verifier);
+        if allow_insecure { p.with_require_https(false) } else { p }
+    } else if let Some(secret) = hmac_sha3_key {
+        let p = horon::HoronPuller::with_hmac_sha3_key(url, local, secret.as_bytes().to_vec());
+        if allow_insecure { p.with_require_https(false) } else { p }
+    } else if let Some(pk_hex) = ed25519_pubkey {
         let verifier = horon::Ed25519Verifier::from_hex(pk_hex).map_err(|e| e.to_string())?;
         let p = horon::HoronPuller::new(url, local, verifier);
         if allow_insecure {
@@ -1917,7 +1942,8 @@ fn pull(args: &[String]) -> Result<(), String> {
         horon::HoronPuller::insecure_unsigned(url, local)
     } else {
         return Err(
-            "refusing unsigned replication by default: pass --ed25519-pubkey <64-hex>, \
+            "refusing unsigned replication by default: pass --pq-pubkey <spec|file>, \
+             --mldsa65-pubkey <hex|file>, --hmac-sha3-key <secret>, --ed25519-pubkey <64-hex>, \
              --hmac-key <secret>, or opt out explicitly with --insecure-unsigned"
                 .into(),
         );
@@ -1939,6 +1965,122 @@ fn pull(args: &[String]) -> Result<(), String> {
             None => return Ok(()),
         }
     }
+}
+
+fn load_inline_or_file(val: &str) -> Result<String, String> {
+    let p = Path::new(val);
+    if p.is_file() {
+        std::fs::read_to_string(p).map_err(|e| format!("failed to read {}: {}", val, e))
+    } else {
+        Ok(val.to_string())
+    }
+}
+
+fn cmd_pq_keygen(args: &[String]) -> Result<(), String> {
+    let out_path = positional(args, 0)?;
+    let kp = horon::PqSigningKeypair::generate().map_err(|e| e.to_string())?;
+    let vk = kp.verifying_key();
+    let text = kp.to_keyfile_text();
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(out_path)
+            .map_err(|e| format!("failed to create {}: {}", out_path, e))?;
+        f.write_all(text.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("failed to write {}: {}", out_path, e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(out_path, text.as_bytes())
+            .map_err(|e| format!("failed to write {}: {}", out_path, e))?;
+    }
+    println!("generated hybrid Ed25519+ML-DSA-65 keypair:");
+    println!("  keyfile:    {}", out_path);
+    println!("  key_id:     {}", vk.key_id());
+    println!("  public_key: {}", vk.to_compact_string());
+    Ok(())
+}
+
+fn cmd_upgrade_pq(args: &[String]) -> Result<(), String> {
+    let file = positional(args, 0)?;
+    let key_arg = flag_value(args, "--pq-key")
+        .ok_or_else(|| "missing required --pq-key <keyfile|128-hex-seed>".to_string())?;
+    let key_text = load_inline_or_file(key_arg)?;
+    let kp = horon::PqSigningKeypair::from_seed_text(&key_text).map_err(|e| e.to_string())?;
+    let origin = flag_value(args, "--origin")
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            Path::new(file)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(file)
+                .to_string()
+        });
+
+    let mut policy = horon::PqUpgradePolicy::new(origin, kp)
+        .with_require_legacy_signature(has_flag(args, "--require-legacy-sig"))
+        .with_upgrade_v1_format(!has_flag(args, "--no-v1-upgrade"))
+        .with_keep_legacy_backup(!has_flag(args, "--no-backup"));
+
+    if let Some(cp) = flag_value(args, "--checkpoint") {
+        policy = policy.with_checkpoint_path(cp);
+    }
+    if let Some(ed_hex) = flag_value(args, "--legacy-ed25519-pubkey") {
+        let ed_verifier = horon::Ed25519Verifier::from_hex(ed_hex).map_err(|e| e.to_string())?;
+        policy = policy.with_legacy_ed25519_pubkey(ed_verifier.public_key_bytes());
+    }
+
+    let report = horon::pq_upgrade_file(file, &policy).map_err(|e| e.to_string())?;
+    println!("action:     {:?}", report.action);
+    println!("format:     v{} -> v{}", report.source_format_version, report.target_format_version);
+    println!("nodes:      {}", report.node_count);
+    println!("epoch:      {} (next_seq={})", report.epoch, report.next_seq);
+    println!("bytes:      {}", report.file_bytes);
+    println!("sha3_256:   {}", report.sha3_256_hex);
+    println!("key_id:     {}", report.key_id);
+    println!("checkpoint: {}", report.checkpoint_path.display());
+    if let Some(bak) = report.legacy_backup_path {
+        println!("legacy_bak: {}", bak.display());
+    }
+    Ok(())
+}
+
+fn cmd_verify_pq(args: &[String]) -> Result<(), String> {
+    let file = positional(args, 0)?;
+    let pub_arg = flag_value(args, "--pq-pubkey")
+        .ok_or_else(|| "missing required --pq-pubkey <pubfile|compact-key>".to_string())?;
+    let pub_text = load_inline_or_file(pub_arg)?;
+    let vk = horon::PqVerifyingKey::from_compact_string(&pub_text).map_err(|e| e.to_string())?;
+    let origin = flag_value(args, "--origin")
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            Path::new(file)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(file)
+                .to_string()
+        });
+    let cp_path = flag_value(args, "--checkpoint").map(Path::new);
+    let cp = horon::verify_htt_pq_checkpoint(file, &origin, &vk, cp_path)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "OK verified {} (scheme={}, key_id={}, v{}, nodes={}, epoch={}, next_seq={}, bytes={})",
+        file,
+        cp.scheme.as_str(),
+        cp.key_id,
+        cp.format_version,
+        cp.node_count,
+        cp.epoch,
+        cp.next_seq,
+        cp.file_bytes
+    );
+    Ok(())
 }
 
 #[cfg(test)]

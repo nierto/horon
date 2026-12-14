@@ -41,6 +41,11 @@ crc32fast = "1.4"
 # Constant-time RFC 8032 Ed25519 signature verification for signed replication
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 
+# Post-quantum cryptography (NIST FIPS 204 ML-DSA-65 + SHA3-256 + OS CSPRNG)
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "getrandom", "rand_core"] }
+sha3 = "0.10"
+getrandom = "0.2"
+
 # Logging
 log = "0.4"
 

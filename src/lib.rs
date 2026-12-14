@@ -47,6 +47,7 @@ pub mod fsck;
 pub mod hilbert;
 pub mod history;
 pub mod partial;
+pub mod pq;
 pub mod pull;
 pub mod quant;
 #[cfg(feature = "topon")]
@@ -71,6 +72,17 @@ pub use file::{
 pub use fsck::{fsck_file, repair_file, FsckIssue, FsckReport, FsckStatus, RepairReport};
 pub use history::{DeltaKind, EpochInfo, HoronHistory, HoronStateView, KeyDelta, StateNode};
 pub use quant::SemLayout;
+pub use pq::{
+    default_checkpoint_path, hmac_sha3_256, inspect_htt_state, pq_upgrade_file, sha3_256_bytes,
+    sign_full_hmac_sha3_256, sign_full_hybrid_pq, sign_full_mldsa65, sign_tail_hmac_sha3_256,
+    sign_tail_hybrid_pq, sign_tail_mldsa65, verify_htt_pq_checkpoint, CheckpointEnvelope,
+    HmacSha3_256Verifier, HttIntegritySnapshot, HybridPqSignature, HybridPqVerifier,
+    MlDsa65Verifier, PqCheckpointScheme, PqSignedCheckpoint, PqSigningKeypair, PqUpgradeAction,
+    PqUpgradePolicy, PqUpgradeReport, PqVerifyingKey, ALG_HMAC_SHA3_256,
+    ALG_HYBRID_ED25519_MLDSA65, ALG_MLDSA65, ED25519_PK_LEN, ED25519_SEED_LEN, ED25519_SIG_LEN,
+    HYBRID_PK_LEN, HYBRID_SEED_LEN, HYBRID_SIG_LEN, MLDSA65_PK_LEN, MLDSA65_SEED_LEN,
+    MLDSA65_SIG_LEN,
+};
 pub use pull::{
     sign_full_ed25519, sign_full_hmac_sha256, sign_tail_ed25519, sign_tail_hmac_sha256,
     Ed25519Verifier, FullSyncReason, GetResponse, HeadResponse, HmacSha256Verifier, HoronPuller,

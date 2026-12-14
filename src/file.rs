@@ -268,6 +268,16 @@ pub struct HoronConfig {
     /// ([`Horon::with_write_session`] or [`Horon::close`]) so multiple
     /// processes can share one `.htt` file cleanly without colliding.
     pub lock_timeout: Option<Duration>,
+    /// Optional post-quantum auto-upgrade policy (default: `None`).
+    ///
+    /// When set to `Some(policy)` and the target `.htt` file already exists on
+    /// disk, [`Horon::open_with_config`] runs [`crate::pq::pq_upgrade_file`]
+    /// before opening: verifying full `fsck` health (and any legacy Ed25519
+    /// checkpoint when configured), losslessly upgrading legacy `v1` files to
+    /// `v2` (preserving identical data, metadata, semantic vectors, `epoch`,
+    /// and `next_seq`), and atomically emitting/verifying a `horon-checkpoint-v2`
+    /// hybrid `Ed25519 + ML-DSA-65` + `SHA3-256` sidecar.
+    pub pq_auto_upgrade: Option<crate::pq::PqUpgradePolicy>,
 }
 
 impl Default for HoronConfig {
@@ -291,6 +301,7 @@ impl Default for HoronConfig {
             approximate_semantic: false,
             quantized_semantic: false,
             lock_timeout: None,
+            pq_auto_upgrade: None,
         }
     }
 }
@@ -616,7 +627,13 @@ impl Horon {
         path: P,
         config: HoronConfig,
     ) -> HoronResult<Self> {
-        let core = Arc::new(HoronCore::open_core(path.as_ref(), config)?);
+        let p = path.as_ref();
+        if let Some(ref policy) = config.pq_auto_upgrade {
+            if p.exists() && fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false) {
+                crate::pq::pq_upgrade_file(p, policy)?;
+            }
+        }
+        let core = Arc::new(HoronCore::open_core(p, config)?);
         // The core keeps a Weak to itself so writer threads can hand a strong
         // reference to background compaction without an outer Arc<Horon>.
         let _ = core.self_weak.set(Arc::downgrade(&core));
@@ -699,6 +716,70 @@ impl Horon {
         dst: Q,
     ) -> HoronResult<crate::fsck::RepairReport> {
         crate::fsck::repair_file(src, dst)
+    }
+
+    /// Losslessly upgrade an existing `.htt` file (and/or legacy Ed25519
+    /// checkpoint) to post-quantum `horon-checkpoint-v2` attestation.
+    /// See [`crate::pq::pq_upgrade_file`].
+    pub fn upgrade_to_pq<P: AsRef<Path>>(
+        path: P,
+        policy: &crate::pq::PqUpgradePolicy,
+    ) -> HoronResult<crate::pq::PqUpgradeReport> {
+        crate::pq::pq_upgrade_file(path, policy)
+    }
+
+    /// Flush pending WAL writes and atomically seal the current on-disk `.htt`
+    /// state into a `horon-checkpoint-v2` hybrid `Ed25519 + ML-DSA-65`
+    /// checkpoint at `<file>.htt.checkpoint` (or `checkpoint_path`).
+    pub fn seal_pq_checkpoint(
+        &self,
+        origin: impl Into<String>,
+        keypair: &crate::pq::PqSigningKeypair,
+        checkpoint_path: Option<&Path>,
+    ) -> HoronResult<crate::pq::PqSignedCheckpoint> {
+        // Hold WAL lock across flush + read so no concurrent writer mutates bytes mid-seal.
+        let _wal_guard = {
+            let mut wal = self.core.wal.lock().unwrap_or_else(|e| e.into_inner());
+            wal.flush_pending()?;
+            wal.file.flush()?;
+            if wal.durability != DurabilityMode::Relaxed {
+                wal.file.sync_all()?;
+            }
+            wal
+        };
+        let state = crate::pq::inspect_htt_state(&self.core.path)?;
+        let bytes = fs::read(&self.core.path)?;
+        let node_count = u32::try_from(state.live_node_count).map_err(|_| {
+            HoronError::InvalidFormat("live node count exceeds u32::MAX".into())
+        })?;
+        let cp = crate::pq::PqSignedCheckpoint::sign_hybrid(
+            origin,
+            state.epoch,
+            state.next_seq,
+            state.format_version,
+            node_count,
+            &bytes,
+            keypair,
+        )?;
+        let dst = checkpoint_path
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::pq::default_checkpoint_path(&self.core.path));
+        let mut tmp_os = dst.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        if let Err(e) = f.write_all(cp.to_note().as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        drop(f);
+        fs::rename(&tmp_path, &dst)?;
+        Ok(cp)
     }
 }
 
@@ -1245,6 +1326,7 @@ impl HoronCore {
             history_retention: config.history_retention,
             quantized_semantic: header.quantized_semantic(),
             lock_timeout: config.lock_timeout,
+            pq_auto_upgrade: config.pq_auto_upgrade.clone(),
         };
 
         let derived_base_seq = if valid_wal_count > 0 {
@@ -1453,6 +1535,7 @@ impl HoronCore {
             history_retention: config.history_retention,
             quantized_semantic: header.quantized_semantic(),
             lock_timeout: config.lock_timeout,
+            pq_auto_upgrade: config.pq_auto_upgrade.clone(),
         };
 
         let derived_base_seq = if valid_wal_count > 0 {
@@ -3796,6 +3879,11 @@ impl HoronCore {
     /// The current epoch counter (0 = no epoch ever sealed).
     pub fn current_epoch(&self) -> u64 {
         self.current_epoch.load(Ordering::SeqCst)
+    }
+
+    /// The next WAL sequence number that will be assigned on the next write.
+    pub fn next_seq(&self) -> u32 {
+        self.wal.lock().unwrap_or_else(|e| e.into_inner()).next_seq
     }
 
     // ---- On-demand geometry (embed-on-demand) ----
